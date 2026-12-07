@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FCLM Roster Dashboard (Turnos N/D)
 // @namespace    https://fclm-portal.amazon.com/
-// @version      1.5.0
+// @version      1.6.0
 // @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
 // @author       datonat
 // @match        https://fclm-portal.amazon.com/*
@@ -15,6 +15,7 @@
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @noframes
 // ==/UserScript==
+// CHANGELOG v1.6.0: Nuevos: ordenar por antigüedad (menos días ↔ más días) con un clic.
 // CHANGELOG v1.5.0: Banner de actualización cuando hay una versión nueva en GitHub · botón "Buscar actualización".
 // CHANGELOG v1.4.1: Actualización automática desde GitHub.
 // CHANGELOG v1.4.0: Support (1393, 1299070) fuera del HC de Operaciones · filtro de varios managers.
@@ -25,7 +26,7 @@
   if (window.top !== window.self) return;
 
   /* ============================== CONFIG ============================== */
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
   const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
   const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
@@ -402,6 +403,8 @@
       checkin: (a, b) => ((a.firstIn ? a.firstIn.getTime() : 9e15) - (b.firstIn ? b.firstIn.getTime() : 9e15)) || nm(a, b),
       status: (a, b) => (ST_ORDER[a.st] - ST_ORDER[b.st]) || (b.isLate - a.isLate) || nm(a, b),
       shift: (a, b) => (a.e.shift || '').localeCompare(b.e.shift || '') || nm(a, b),
+      tenAsc: (a, b) => ((a.tenure == null ? 9e9 : a.tenure) - (b.tenure == null ? 9e9 : b.tenure)) || nm(a, b),
+      tenDesc: (a, b) => ((b.tenure == null ? -9e9 : b.tenure) - (a.tenure == null ? -9e9 : a.tenure)) || nm(a, b),
     };
     return r.sort(by[S.sort] || nm);
   }
@@ -706,6 +709,8 @@
   .mopt .mc{font-size:11px;color:#94a3b8;font-variant-numeric:tabular-nums}
   .sbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#1a2440;border:1px solid #ff9900;border-radius:10px;padding:7px 10px;margin-bottom:10px;font-size:12px;color:#e2e8f0}
   .sbar .ib{margin-left:auto}
+  .nbar{border-color:#155e75}
+  .nbar .tseg{margin-left:auto}
   .sbar small{color:#94a3b8}
   #qI.act{border-color:#ff9900;box-shadow:0 0 0 1px #ff9900}
   .tag.ib{color:#93c5fd;border-color:#1e3a8a;background:#0b1a3a;font-weight:800}
@@ -764,6 +769,8 @@
             <option value="checkin">Orden: Check-in</option>
             <option value="status">Orden: Estado</option>
             <option value="shift">Orden: Turno</option>
+            <option value="tenAsc">Orden: Antigüedad ↑ (menos días)</option>
+            <option value="tenDesc">Orden: Antigüedad ↓ (más días)</option>
           </select>
           <div class="seg" id="segV"><button data-view="grid" title="Tarjetas con foto">▦ Tarjetas</button><button data-view="table" title="Tabla compacta">☰ Tabla</button><button data-view="mgr" title="Resumen de asistencia por manager">▤ Managers</button></div>
         </div>
@@ -902,12 +909,18 @@
       else S.letters = [...new Set(D.roster.filter(e => code2(e)[0] === S.type).map(e => code2(e)[1]).filter(Boolean))];
       save(); render(); return;
     }
-    if (d.kpi) { S.status = (S.status === d.kpi || d.kpi === 'all') ? 'all' : d.kpi; if (S.view === 'mgr') S.view = S.prevView || 'grid'; save(); render(); return; }
+    if (d.kpi) {
+      const was = S.status;
+      S.status = (S.status === d.kpi || d.kpi === 'all') ? 'all' : d.kpi;
+      if (S.status === 'new' && was !== 'new' && !/^ten/.test(S.sort)) { S.prevSort = S.sort; S.sort = 'tenAsc'; }
+      else if (was === 'new' && S.status !== 'new' && S.prevSort) { S.sort = S.prevSort; S.prevSort = null; } if (S.view === 'mgr') S.view = S.prevView || 'grid'; save(); render(); return; }
     switch (d.act) {
       case 'open': toggleMin(false); break;
       case 'min': toggleMin(true); break;
       case 'refresh': loadAtt(true); break;
       case 'csv': exportCSV(); break;
+      case 'tenAsc': case 'tenDesc': S.sort = d.act; S.prevSort = S.prevSort || null; save(); render(); $('#body').scrollTop = 0; break;
+      case 'tenFlip': S.sort = S.sort === 'tenAsc' ? 'tenDesc' : 'tenAsc'; save(); render(); $('#body').scrollTop = 0; break;
       case 'updNow': window.open(UPDATE_URL, '_blank'); hideBanner(); toast('Confirma “Actualizar” en Tampermonkey y recarga FCLM'); break;
       case 'updLater': { const st = store.get('upd', {}); st.dismissed = st.ver; store.set('upd', st); hideBanner(); break; }
       case 'updClose': hideBanner(); break;
@@ -1133,7 +1146,16 @@
     else if (!S.letters.length) body.innerHTML = `<div class="empty">Selecciona al menos un turno (chips de arriba).</div>`;
     else if (S.view === 'mgr') body.innerHTML = mgrHTML(all);
     else if (!list.length) body.innerHTML = `<div class="empty">Sin resultados con los filtros actuales.</div>`;
-    else body.innerHTML = S.view === 'table' ? tableHTML(list) : `<div class="grid">${list.map(cardHTML).join('')}</div>`;
+    else {
+      let bar = '';
+      if (S.status === 'new') {
+        const tn = list.map(x => x.tenure).filter(v => v != null);
+        const lo = tn.length ? Math.max(0, Math.min(...tn)) : 0, hi = tn.length ? Math.max(...tn) : 0;
+        bar = `<div class="sbar nbar">🆕 <b>${list.length}</b> AA nuevos (&lt;${NEW_DAYS} días) <small>· de ${lo} a ${hi} días</small>
+          <span class="seg tseg"><button data-act="tenAsc" class="${S.sort === 'tenAsc' ? 'on' : ''}" title="Primero los que llevan menos días">↑ Menos días primero</button><button data-act="tenDesc" class="${S.sort === 'tenDesc' ? 'on' : ''}" title="Primero los que llevan más días">↓ Más días primero</button></span></div>`;
+      }
+      body.innerHTML = bar + (S.view === 'table' ? tableHTML(list) : `<div class="grid">${list.map(cardHTML).join('')}</div>`);
+    }
     body.scrollTop = st;
 
     const s = SHIFTS[S.type];
