@@ -1,25 +1,31 @@
 // ==UserScript==
 // @name         FCLM Roster Dashboard (Turnos N/D)
 // @namespace    https://fclm-portal.amazon.com/
-// @version      1.4.1
+// @version      1.5.0
 // @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
 // @author       datonat
 // @match        https://fclm-portal.amazon.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_xmlhttpRequest
+// @connect      raw.githubusercontent.com
 // @run-at       document-idle
 // @homepageURL  https://github.com/datona44/Tamper-Monkis
 // @updateURL    https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @noframes
 // ==/UserScript==
+// CHANGELOG v1.5.0: Banner de actualización cuando hay una versión nueva en GitHub · botón "Buscar actualización".
+// CHANGELOG v1.4.1: Actualización automática desde GitHub.
+// CHANGELOG v1.4.0: Support (1393, 1299070) fuera del HC de Operaciones · filtro de varios managers.
+// CHANGELOG v1.3.0: Búsqueda por nombre/login/ID con Enter o botón.
 
 (function () {
   'use strict';
   if (window.top !== window.self) return;
 
   /* ============================== CONFIG ============================== */
-  const VERSION = '1.4.1';
+  const VERSION = '1.5.0';
   const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
   const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
   const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
@@ -45,6 +51,8 @@
     D: { label: 'Día',   end: [0, 19, 0], qs: [0, 5, 30],  qe: [0, 19, 30] },
     N: { label: 'Noche', end: [1, 5, 30], qs: [0, 17, 30], qe: [1, 7, 0] },
   };
+  const UPDATE_URL = 'https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js';
+  const UPDATE_CHECK_MIN = 30;                               // revisar GitHub como máximo cada 30 min
   const PHOTO = id => `https://badgephotos.corp.amazon.com/?employeeid=${encodeURIComponent(id)}`;
 
   /* ============================== STORAGE ============================== */
@@ -483,6 +491,96 @@
     toast(`CSV exportado: ${rows.length} filas`);
   }
 
+  /* ============================== ACTUALIZACIONES ============================== */
+  const cmpVer = (a, b) => {
+    const x = String(a).split('.').map(n => parseInt(n, 10) || 0), y = String(b).split('.').map(n => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0 ? 1 : -1; }
+    return 0;
+  };
+
+  // Lee el archivo de GitHub (GM_xmlhttpRequest evita bloqueos de CSP de FCLM)
+  function getRemote() {
+    const url = UPDATE_URL + '?t=' + Date.now();
+    if (typeof GM_xmlhttpRequest === 'function') {
+      return new Promise((res, rej) => GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 15000, headers: { 'Cache-Control': 'no-cache' },
+        onload: r => (r.status >= 200 && r.status < 300) ? res(r.responseText) : rej(new Error('HTTP ' + r.status)),
+        onerror: () => rej(new Error('red')), ontimeout: () => rej(new Error('timeout')),
+      }));
+    }
+    return fetch(url, { cache: 'no-store' }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); });
+  }
+
+  function parseRemote(txt) {
+    const head = (txt.match(/\/\/ ==UserScript==([\s\S]*?)\/\/ ==\/UserScript==/) || [])[1] || '';
+    const ver = (head.match(/@version\s+([\d.]+)/) || [])[1];
+    const notes = [];
+    const re = /^\/\/\s*CHANGELOG\s+v?([\d.]+)\s*:\s*(.+)$/gm;
+    let m;
+    while ((m = re.exec(txt))) notes.push({ v: m[1], t: m[2].trim() });
+    return ver ? { ver, notes } : null;
+  }
+
+  async function checkUpdate(manual) {
+    const st = store.get('upd', {});
+    if (!manual && st.ts && Date.now() - st.ts < UPDATE_CHECK_MIN * 60000) {
+      if (st.ver && cmpVer(st.ver, VERSION) > 0 && st.dismissed !== st.ver) showUpdate(st);
+      return;
+    }
+    try {
+      const r = parseRemote(await getRemote());
+      if (!r) throw new Error('no se encontró @version en GitHub');
+      const nst = { ts: Date.now(), ver: r.ver, notes: r.notes, dismissed: st.dismissed || '' };
+      store.set('upd', nst);
+      if (cmpVer(r.ver, VERSION) > 0) { if (manual || nst.dismissed !== r.ver) showUpdate(nst); }
+      else if (manual) toast(`Ya tienes la última versión (v${VERSION})`);
+    } catch (e) {
+      store.set('upd', Object.assign({}, st, { ts: Date.now() }));   // no reintentar en cada página si GitHub falla
+      if (manual) toast('No se pudo revisar GitHub: ' + e.message);
+    }
+  }
+
+  function notesBetween(notes, from, to) {
+    return (notes || []).filter(n => cmpVer(n.v, from) > 0 && cmpVer(n.v, to) <= 0)
+      .sort((a, b) => cmpVer(b.v, a.v)).slice(0, 4);
+  }
+
+  function showBanner(html, kind, autoHideMs) {
+    const b = $('#upd');
+    b.className = 'upd ' + kind;
+    b.innerHTML = html;
+    placeBanner();
+    clearTimeout(b._t);
+    if (autoHideMs) b._t = setTimeout(hideBanner, autoHideMs);
+  }
+  function hideBanner() { const b = $('#upd'); if (b) { b.className = 'upd hide'; b.innerHTML = ''; } }
+
+  // Abajo a la derecha, crece hacia arriba; encima de la pastilla si está visible
+  function placeBanner() {
+    const b = $('#upd'), f = $('#fab');
+    b.style.bottom = (f && !f.classList.contains('hide')) ? (22 + f.offsetHeight + 10) + 'px' : '22px';
+  }
+
+  function showUpdate(st) {
+    const list = notesBetween(st.notes, VERSION, st.ver);
+    showBanner(`
+      <div class="uh"><span class="ui">⬆</span><b>Nueva versión v${esc(st.ver)}</b><span class="uv">tienes v${esc(VERSION)}</span><button class="ux" data-act="updLater" title="Recordar con la próxima versión">✕</button></div>
+      ${list.length ? `<ul>${list.map(n => `<li><b>v${esc(n.v)}</b> ${esc(n.t)}</li>`).join('')}</ul>` : ''}
+      <div class="ua"><button class="ib pri sm" data-act="updNow">Actualizar</button><button class="ib sm" data-act="updLater">Después</button></div>`, 'new');
+  }
+
+  // Tras instalar una versión nueva: aviso breve de "Actualizado"
+  function showUpdatedNotice() {
+    const seen = store.get('seenVer', null);
+    store.set('seenVer', VERSION);
+    if (!seen || cmpVer(VERSION, seen) <= 0) return;
+    // Notas guardadas en la última revisión de GitHub
+    const list = notesBetween(store.get('upd', {}).notes, seen, VERSION);
+    showBanner(`
+      <div class="uh"><span class="ui">✓</span><b>Actualizado a v${esc(VERSION)}</b><span class="uv">antes v${esc(seen)}</span><button class="ux" data-act="updClose">✕</button></div>
+      ${list.length ? `<ul>${list.map(n => `<li><b>v${esc(n.v)}</b> ${esc(n.t)}</li>`).join('')}</ul>` : ''}`, 'done', 9000);
+  }
+
   /* ============================== UI ============================== */
   const CSS = `
   :host{all:initial}
@@ -579,6 +677,19 @@
   .toast{position:absolute;bottom:54px;left:50%;transform:translateX(-50%);background:#ff9900;color:#111;padding:7px 14px;border-radius:9px;font-weight:800;opacity:0;transition:opacity .2s;pointer-events:none;z-index:6}
   .toast.on{opacity:1}
   .t-cyan{color:#67e8f9}
+  .upd{position:fixed;right:22px;bottom:22px;z-index:2147483001;width:320px;background:#0b1220;color:#e2e8f0;border:1px solid #ff9900;border-radius:12px;box-shadow:0 14px 40px rgba(0,0,0,.5);padding:10px 12px;font-size:12px;animation:upIn .22s ease-out}
+  .upd.hide{display:none}
+  .upd.done{border-color:#22c55e}
+  .upd .uh{display:flex;align-items:center;gap:7px}
+  .upd .ui{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;background:#ff9900;color:#111;font-weight:900;flex:none}
+  .upd.done .ui{background:#22c55e}
+  .upd .uv{color:#94a3b8;font-size:11px;margin-left:auto}
+  .upd .ux{background:none;border:0;color:#94a3b8;cursor:pointer;font-size:13px;padding:0 2px}
+  .upd .ux:hover{color:#fff}
+  .upd ul{margin:8px 0 2px;padding-left:16px;color:#cbd5e1;max-height:120px;overflow:auto}
+  .upd li{margin:2px 0}
+  .upd .ua{display:flex;gap:6px;justify-content:flex-end;margin-top:8px}
+  @keyframes upIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
   .tag.sup{color:#fde68a;border-color:#78350f;background:#2a1a05;font-weight:800}
   .seg button.sep{margin-left:9px;position:relative}
   .seg button.sep:before{content:'';position:absolute;left:-6px;top:5px;bottom:5px;width:1px;background:#2b3a55}
@@ -619,6 +730,7 @@
     document.body.appendChild(host);
     root = host.attachShadow({ mode: 'open' });
     root.innerHTML = `<style>${CSS}</style>
+      <div class="upd hide" id="upd"></div>
       <div class="fab hide" id="fab" data-act="open" title="Abrir Roster (Alt+R)">👥 <span id="fabTxt">Roster</span></div>
       <div class="panel hide" id="panel">
         <div class="hdr" id="hdr">
@@ -666,6 +778,7 @@
           <label>Tolerancia <input type="number" id="tolI" min="0" max="120"> min</label>
           <span class="sp"></span>
           <span id="winInfo"></span>
+          <button class="ib sm" data-act="updCheck" title="Revisar si hay una versión nueva en GitHub">⬆ Buscar actualización</button>
           <span>v${VERSION}</span>
         </div>
         <div class="ld" id="ld"><div><div class="spin"></div><div id="ldT">Cargando…</div></div></div>
@@ -742,6 +855,7 @@
     $('#panel').classList.toggle('hide', S.min);
     $('#fab').classList.toggle('hide', !S.min);
     if (!S.min) place();
+    if (!$('#upd').classList.contains('hide')) placeBanner();
   }
 
   function toggleMin(force) {
@@ -794,6 +908,10 @@
       case 'min': toggleMin(true); break;
       case 'refresh': loadAtt(true); break;
       case 'csv': exportCSV(); break;
+      case 'updNow': window.open(UPDATE_URL, '_blank'); hideBanner(); toast('Confirma “Actualizar” en Tampermonkey y recarga FCLM'); break;
+      case 'updLater': { const st = store.get('upd', {}); st.dismissed = st.ver; store.set('upd', st); hideBanner(); break; }
+      case 'updClose': hideBanner(); break;
+      case 'updCheck': checkUpdate(true); break;
       case 'mgrToggle': toggleMgrPop(); break;
       case 'mgrClear': S.mgrs = []; clearSearch(true); render(); break;
       case 'mgrAll': {
@@ -1047,6 +1165,9 @@
     render();
     if (!S.min) ensureLoaded();
     setInterval(tick, 60000);
+    showUpdatedNotice();
+    setTimeout(() => checkUpdate(false), 4000);                       // no compite con la carga del roster
+    setInterval(() => { if (!document.hidden) checkUpdate(false); }, UPDATE_CHECK_MIN * 60000);
   }
 
   if (document.body) init(); else window.addEventListener('DOMContentLoaded', init);
