@@ -1,0 +1,1053 @@
+// ==UserScript==
+// @name         FCLM Roster Dashboard (Turnos N/D)
+// @namespace    https://fclm-portal.amazon.com/
+// @version      1.4.1
+// @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
+// @author       datonat
+// @match        https://fclm-portal.amazon.com/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @run-at       document-idle
+// @homepageURL  https://github.com/datona44/Tamper-Monkis
+// @updateURL    https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
+// @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
+// @noframes
+// ==/UserScript==
+
+(function () {
+  'use strict';
+  if (window.top !== window.self) return;
+
+  /* ============================== CONFIG ============================== */
+  const VERSION = '1.4.1';
+  const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
+  const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
+  const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
+  const ATT_CACHE_MIN = 3;                                   // reusar checadas si tienen < 3 min
+  const AUTO_REFRESH_MIN = 5;
+  // Departamentos (Dept ID del Employee Roster)
+  // Dept ID -> grupo. Operaciones = Inbound + Outbound. Support NO cuenta en el HC de Operaciones.
+  const DEPT_MAP = {
+    '1299010': 'ib',   // Inbound
+    '1299040': 'ob',   // Outbound
+    '1393': 'sup',     // FC Support
+    '1299070': 'sup',  // FC Support
+  };
+  const GROUPS = {
+    ib:  { label: 'Inbound',  short: 'IB',  cls: 'ib',  ops: true },
+    ob:  { label: 'Outbound', short: 'OB',  cls: 'ob',  ops: true },
+    sup: { label: 'Support',  short: 'SUP', cls: 'sup', ops: false },
+  };
+  const DEPT_KEYS = ['ops', 'ib', 'ob', 'sup', 'other'];
+  const NEW_DAYS = 30;                                       // AA "Nuevo" si ingresó hace menos de N días
+  // [offsetDía, hora, minuto] relativo a la FECHA DE INICIO del turno
+  const SHIFTS = {
+    D: { label: 'Día',   end: [0, 19, 0], qs: [0, 5, 30],  qe: [0, 19, 30] },
+    N: { label: 'Noche', end: [1, 5, 30], qs: [0, 17, 30], qe: [1, 7, 0] },
+  };
+  const PHOTO = id => `https://badgephotos.corp.amazon.com/?employeeid=${encodeURIComponent(id)}`;
+
+  /* ============================== STORAGE ============================== */
+  /*STORE_START*/
+  const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function';
+  const store = {
+    get(k, d) {
+      try {
+        const raw = hasGM ? GM_getValue(k) : window.localStorage.getItem('frd_' + k);
+        return raw == null ? d : JSON.parse(raw);
+      } catch (e) { return d; }
+    },
+    set(k, v) {
+      try {
+        const s = JSON.stringify(v);
+        if (hasGM) GM_setValue(k, s); else window.localStorage.setItem('frd_' + k, s);
+      } catch (e) { console.warn('[FRD] no se pudo guardar', k, e); }
+    },
+  };
+  /*STORE_END*/
+
+  /* ============================== STATE ============================== */
+  const DEF = {
+    min: false, x: null, y: 70, w: 1080, h: 700,
+    letters: DEFAULT_LETTERS.slice(), status: 'all', sort: 'name', view: 'grid',
+    others: false, auto: true, tol: 5, dept: 'ops',
+  };
+  const S = Object.assign({}, DEF, store.get('ui', {}), { type: 'D', date: new Date(), manual: false, mgrs: [], q: '' });
+  const save = () => store.set('ui', {
+    min: S.min, x: S.x, y: S.y, w: S.w, h: S.h, letters: S.letters, status: S.status,
+    sort: S.sort, view: S.view, others: S.others, auto: S.auto, tol: S.tol, dept: S.dept,
+  });
+  const D = { roster: [], rosterTs: 0, byId: new Map(), att: null, attMap: new Map(), loaded: false, reqId: 0 };
+
+  /* ============================== UTILS ============================== */
+  const pad = n => String(n).padStart(2, '0');
+  const ymd = d => `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+  const iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const hm = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const dt = d => `${iso(d)} ${hm(d)}`;
+  const sod = d => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; };
+  const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const at = (date, arr) => { const x = addDays(sod(date), arr[0]); x.setHours(arr[1], arr[2], 0, 0); return x; };
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmtName = s => (s || '').replace(/\s*,\s*/, ', ');
+  const initials = s => (s || '?').split(/[,\s]+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase();
+  const parseISO = s => { const p = s.split('-').map(Number); return new Date(p[0], p[1] - 1, p[2]); };
+  const fmtTs = ts => { const d = new Date(ts); return `${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${hm(d)}`; };
+  const code2 = e => (e.shift || '').slice(0, 2).toUpperCase();
+  const parseYMD = s => { const m = /(\d{4})\D(\d{1,2})\D(\d{1,2})/.exec(s || ''); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null; };
+  const grpOf = e => DEPT_MAP[String(e.dept || '').trim()] || 'other';
+  const deptInfo = e => GROUPS[grpOf(e)] || null;
+  const deptLabel = e => (deptInfo(e) || {}).label || (e.dept ? 'Otro' : '');
+  const matchDept = e => { const g = grpOf(e); return S.dept === 'ops' ? !!(GROUPS[g] && GROUPS[g].ops) : g === S.dept; };
+  const deptName = () => S.dept === 'ops' ? 'Operaciones (IB+OB)' : S.dept === 'other' ? 'Otros deptos' : GROUPS[S.dept].label;
+  const deptShort = () => S.dept === 'ops' ? 'Ops' : S.dept === 'other' ? 'Otros' : GROUPS[S.dept].label;
+  const codesOf = g => Object.keys(DEPT_MAP).filter(k => DEPT_MAP[k] === g).join(', ');
+  function normDept() {
+    const legacy = { all: 'ops', '1299010': 'ib', '1299040': 'ob' };   // valores guardados por v1.2/v1.3
+    if (legacy[S.dept]) S.dept = legacy[S.dept];
+    if (!DEPT_KEYS.includes(S.dept)) S.dept = 'ops';
+  }
+  // Managers (selección múltiple; vacío = todos)
+  const mgrSet = () => S.mgrs.length ? new Set(S.mgrs) : null;
+  const byMgr = list => { const m = mgrSet(); return m ? list.filter(x => m.has(x.e.mgr)) : list; };
+  const csvq = v => { v = v == null ? '' : String(v); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  const tdLink = id => `/employee/timeDetails?employeeId=${encodeURIComponent(id)}&warehouseId=${WH}&spanType=Day&startDateDay=${encodeURIComponent(ymd(S.date))}`;
+
+  // Día 05:30–19:00 · Noche 19:00–05:30 (la noche usa la fecha en que inicia)
+  function detectShift(now = new Date()) {
+    const m = now.getHours() * 60 + now.getMinutes();
+    if (m >= 19 * 60) return { type: 'N', date: sod(now) };
+    if (m < 5 * 60 + 30) return { type: 'N', date: addDays(sod(now), -1) };
+    return { type: 'D', date: sod(now) };
+  }
+
+  // Fecha de inicio más reciente para el tipo de turno elegido manualmente
+  function defaultDate(type, now = new Date()) {
+    const m = now.getHours() * 60 + now.getMinutes();
+    if (type === 'N') return m < 5 * 60 + 30 ? addDays(sod(now), -1) : sod(now);
+    return sod(now);
+  }
+
+  function parseCSV(text) {
+    const rows = []; let row = [], f = '', q = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (q) {
+        if (ch === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; }
+        else f += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === ',') { row.push(f); f = ''; }
+      else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        row.push(f); if (row.length > 1 || row[0] !== '') rows.push(row); row = []; f = '';
+      } else f += ch;
+    }
+    if (f !== '' || row.length) { row.push(f); rows.push(row); }
+    return rows;
+  }
+
+  // "11/26/26, 3:00 PM" (con U+202F) -> Date local
+  function parsePunch(s) {
+    s = String(s).replace(/[\u202f\u00a0]/g, ' ').trim();
+    const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4}),?\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*([AaPp])?/);
+    if (!m) return null;
+    let y = +m[3]; if (y < 100) y += 2000;
+    let h = +m[4];
+    if (m[6]) { const p = m[6].toUpperCase(); if (p === 'P' && h < 12) h += 12; if (p === 'A' && h === 12) h = 0; }
+    return new Date(y, +m[1] - 1, +m[2], h, +m[5]);
+  }
+
+  /* ============================== DATA ============================== */
+  // Reintenta fallas de red momentáneas (no errores HTTP)
+  async function getRetry(url, tries = 3) {
+    for (let i = 1; ; i++) {
+      try { return await fetch(url, { credentials: 'include' }); }
+      catch (e) {
+        if (i >= tries) throw new Error('Sin conexión con FCLM (' + e.message + '). Usa ⟳ Actualizar o recarga la página.');
+        await new Promise(r => setTimeout(r, 1200 * i));
+      }
+    }
+  }
+  async function fetchRoster() {
+    const q = new URLSearchParams({
+      warehouseId: WH, employeeStatusActive: 'true', _employeeStatusActive: 'on',
+      _employeeStatusLeaveOfAbsence: 'on', _employeeStatusExempt: 'on',
+      employeeTypeAmzn: 'true', _employeeTypeAmzn: 'on', employeeTypeTemp: 'true', _employeeTypeTemp: 'on',
+      employeeType3Pty: 'true', _employeeType3Pty: 'on', hideColumns: '', submit: 'true',
+    });
+    const r = await getRetry('/employee/employeeRoster?' + q.toString());
+    if (!r.ok) throw new Error('Roster HTTP ' + r.status);
+    const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+    const t = doc.querySelector('table.employeeList');
+    if (!t || !t.tHead) throw new Error('No se encontró la tabla del Employee Roster (¿sesión de Midway expirada? recarga la página)');
+    const heads = [...t.tHead.rows[0].cells].map(c => c.textContent.trim());
+    const ix = n => heads.indexOf(n);
+    const I = {
+      id: ix('Employee ID'), login: ix('User ID'), name: ix('Employee Name'), badge: ix('Badge Barcode ID'),
+      start: ix('Employment Start Date'), type: ix('Employment Type'), mgr: ix('Manager Name'),
+      job: ix('Job Title'), shift: ix('Shift Pattern'), dept: ix('Department ID'),
+    };
+    const list = [];
+    for (const tr of t.tBodies[0].rows) {
+      const c = k => (I[k] >= 0 && tr.cells[I[k]]) ? tr.cells[I[k]].textContent.trim() : '';
+      const id = c('id'); if (!id) continue;
+      list.push({ id, login: c('login'), name: c('name'), badge: c('badge'), start: c('start'), type: c('type'), mgr: c('mgr'), job: c('job'), shift: c('shift'), dept: c('dept') });
+    }
+    if (!list.length) throw new Error('El roster regresó vacío');
+    return list;
+  }
+
+  async function fetchAttendance(type, date) {
+    const s = SHIFTS[type], a = at(date, s.qs), b = at(date, s.qe);
+    const q = new URLSearchParams({
+      reportFormat: 'CSV', warehouseId: WH, spanType: 'Intraday', startDateDay: ymd(a), maxIntradayDays: '30',
+      startDateIntraday: ymd(a), startHourIntraday: String(a.getHours()), startMinuteIntraday: String(a.getMinutes()),
+      endDateIntraday: ymd(b), endHourIntraday: String(b.getHours()), endMinuteIntraday: String(b.getMinutes()),
+    });
+    const r = await getRetry('/reports/employeeAttendance?' + q.toString());
+    if (!r.ok) throw new Error('Attendance HTTP ' + r.status);
+    const txt = await r.text();
+    if (/^\s*</.test(txt)) throw new Error('Attendance no devolvió CSV (¿sesión de Midway expirada? recarga la página)');
+    const rows = parseCSV(txt);
+    const h = (rows.shift() || []).map(x => x.trim().toLowerCase());
+    const I = { id: h.indexOf('employee id'), name: h.indexOf('employee name'), mgr: h.indexOf('manager'), shift: h.indexOf('shift'), type: h.indexOf('punch type'), time: h.indexOf('punch time') };
+    if (I.id < 0 || I.time < 0 || I.type < 0) throw new Error('Formato de CSV inesperado: ' + h.join(' | '));
+    const out = [];
+    for (const row of rows) {
+      const t = parsePunch(row[I.time] || ''); if (!t) continue;
+      out.push([row[I.id], row[I.name] || '', row[I.mgr] || '', row[I.shift] || '', /^\s*in/i.test(row[I.type]) ? 'In' : 'Out', t.getTime()]);
+    }
+    return { key: `${type}_${iso(date)}`, ts: Date.now(), from: a.getTime(), to: b.getTime(), rows: out };
+  }
+
+  function buildAttMap(att) {
+    const m = new Map();
+    for (const [id, name, mgr, shift, type, ms] of att.rows) {
+      let e = m.get(id);
+      if (!e) { e = { name, mgr, shift, punches: [] }; m.set(id, e); }
+      e.punches.push({ type, t: new Date(ms) });
+    }
+    for (const e of m.values()) e.punches.sort((x, y) => x.t - y.t);
+    return m;
+  }
+
+  function setRoster(o) { D.roster = o.list; D.rosterTs = o.ts; D.byId = new Map(o.list.map(e => [e.id, e])); }
+
+  async function loadRoster(force) {
+    const c = store.get('roster_' + WH, null);
+    if (!force && c && c.list && c.list.length && 'dept' in c.list[0] && Date.now() - c.ts < ROSTER_TTL_H * 3600e3) { setRoster(c); return; }
+    busy('Cargando roster de ' + WH + ' (solo una vez)…');
+    try {
+      const list = await fetchRoster();
+      const obj = { ts: Date.now(), list };
+      store.set('roster_' + WH, obj); setRoster(obj); setErr('');
+      toast(`Roster cargado: ${list.length} AA`);
+    } catch (e) { setErr(e.message); if (c && c.list) setRoster(c); }
+    finally { busy(false); }
+  }
+
+  async function loadAtt(force) {
+    const key = `${S.type}_${iso(S.date)}`;
+    const c = store.get('att_' + WH, null);
+    if (!force && c && c.key === key && Date.now() - c.ts < ATT_CACHE_MIN * 60000) {
+      D.att = c; D.attMap = buildAttMap(c); render(); return;
+    }
+    const my = ++D.reqId;
+    busy('Cargando checadas del turno…');
+    try {
+      const a = await fetchAttendance(S.type, S.date);
+      if (my !== D.reqId) return;
+      D.att = a; D.attMap = buildAttMap(a); store.set('att_' + WH, a); setErr('');
+    } catch (e) { if (my === D.reqId) setErr(e.message); }
+    finally { if (my === D.reqId) { busy(false); render(); } }
+  }
+
+  async function ensureLoaded() {
+    if (D.loaded) return;
+    D.loaded = true;
+    await loadRoster(false);
+    await loadAtt(false);
+  }
+
+  /* ============================== LÓGICA ============================== */
+  const ST = {
+    none: { label: 'Sin check-in', cls: 'red' },
+    in:   { label: 'En piso', cls: 'green' },
+    out:  { label: 'Fuera / break', cls: 'amber' },
+    left: { label: 'Salió', cls: 'gray' },
+  };
+  const ST_ORDER = { none: 0, out: 1, in: 2, left: 3 };
+
+  function evalEmp(e, a, end, other) {
+    const ps = a ? a.punches : [];
+    const fi = ps.find(p => p.type === 'In') || null;
+    const last = ps.length ? ps[ps.length - 1] : null;
+    const noIn = ps.length > 0 && ps[0].type === 'Out';   // primera checada es Out -> falta el In de entrada
+    let st = 'none';
+    if (last) st = last.type === 'In' ? 'in' : (last.t.getTime() >= end.getTime() - 45 * 60000 ? 'left' : 'out');
+    let late = null;
+    const m = /X(\d{2})(\d{2})/.exec(e.shift || '');
+    if (!other && fi && m && !noIn) {
+      const start = new Date(S.date); start.setHours(+m[1], +m[2], 0, 0);
+      late = Math.round((fi.t - start) / 60000);
+    }
+    const sd = parseYMD(e.start);
+    const tenure = sd ? Math.round((sod(S.date) - sd) / 86400000) : null;
+    return {
+      e, other, ps, noIn, firstIn: fi ? fi.t : (noIn ? ps[0].t : null), last, st, late, isLate: late != null && late > S.tol,
+      tenure, isNew: tenure != null && tenure < NEW_DAYS,
+    };
+  }
+
+  function compute() {
+    const sel = new Set(S.letters.map(l => S.type + l));
+    const end = at(S.date, SHIFTS[S.type].end);
+    const att = D.attMap, rows = [], seen = new Set();
+    for (const e of D.roster) {
+      if (!sel.has(code2(e))) continue;
+      if (!matchDept(e)) continue;
+      seen.add(e.id);
+      rows.push(evalEmp(e, att.get(e.id), end, false));
+    }
+    if (S.others) {
+      for (const [id, a] of att) {
+        if (seen.has(id) || !a.punches.some(p => p.type === 'In')) continue;
+        const e = D.byId.get(id) || { id, login: '', name: a.name, mgr: a.mgr, shift: a.shift, type: '', job: '', badge: '', dept: '' };
+        if (!matchDept(e)) continue;
+        rows.push(evalEmp(e, a, end, true));
+      }
+    }
+    return rows;
+  }
+
+  /* ---------- Búsqueda: solo nombre / login / Employee ID / badge ---------- */
+  const norm = v => String(v == null ? '' : v).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  const nameWords = v => norm(v).split(/[\s,.\-]+/).filter(Boolean);
+
+  function searchList() {
+    const words = norm(S.q).split(/[\s,;]+/).filter(Boolean);
+    if (!words.length) return [];
+    const sel = new Set(S.letters.map(l => S.type + l));
+    const end = at(S.date, SHIFTS[S.type].end);
+    // Universo: TODO el roster + quien checó y no está en roster (ignora turno, depto, estado y manager)
+    const pool = D.roster.slice();
+    for (const [id, a] of D.attMap) if (!D.byId.has(id)) pool.push({ id, login: '', name: a.name, mgr: a.mgr, shift: a.shift, type: '', job: '', badge: '', dept: '' });
+    const ids = e => [norm(e.login), norm(e.id), norm(e.badge)].filter(Boolean);
+
+    // a) Todas las palabras son login / ID / badge exactos -> esas personas (sirve para pegar varios logins)
+    const exact = new Map();
+    let allExact = true;
+    for (const w of words) {
+      const m = pool.filter(e => ids(e).includes(w));
+      if (!m.length) { allExact = false; break; }
+      for (const e of m) exact.set(e.id, e);
+    }
+    let hits;
+    if (allExact) hits = [...exact.values()];
+    else {
+      // b) Nombre: cada palabra debe ser el INICIO de una palabra del nombre ("dan mart" -> Martinez,Daniel)
+      //    Con una sola palabra también acepta login / ID que empiecen igual ("tata" -> tataleja)
+      hits = pool.filter(e => {
+        const nw = nameWords(e.name);
+        if (words.every(w => nw.some(x => x.startsWith(w)))) return true;
+        return words.length === 1 && ids(e).some(x => x.startsWith(words[0]));
+      });
+    }
+    const rows = hits.map(e => evalEmp(e, D.attMap.get(e.id), end, !sel.has(code2(e))));
+    const st = S.status; S.status = 'all';
+    try { return applyFilters(rows); } finally { S.status = st; }
+  }
+
+  function applySearch() {
+    const v = $('#qI').value.trim();
+    if (!v) { clearSearch(); return; }
+    S.q = v;
+    if (S.view === 'mgr') S.view = S.prevView || 'grid';
+    render();
+    $('#body').scrollTop = 0;
+    const n = searchList().length;
+    toast(n ? `${n} coincidencia${n === 1 ? '' : 's'}` : 'Sin coincidencias');
+  }
+
+  function clearSearch(silent) {
+    S.q = '';
+    if (root && $('#qI')) $('#qI').value = '';
+    if (!silent) render();
+  }
+
+  function applyFilters(rows) {
+    const s = S.status;
+    const r = rows.filter(x => {
+      if (s === 'checked' && !x.firstIn) return false;
+      if ((s === 'none' || s === 'in' || s === 'out' || s === 'left') && x.st !== s) return false;
+      if (s === 'late' && !x.isLate) return false;
+      if (s === 'noin' && !x.noIn) return false;
+      if (s === 'new' && !x.isNew) return false;
+      if (s === 'other' && !x.other) return false;
+      return true;
+    });
+    const nm = (a, b) => a.e.name.localeCompare(b.e.name);
+    const by = {
+      name: nm,
+      mgr: (a, b) => (a.e.mgr || '').localeCompare(b.e.mgr || '') || nm(a, b),
+      checkin: (a, b) => ((a.firstIn ? a.firstIn.getTime() : 9e15) - (b.firstIn ? b.firstIn.getTime() : 9e15)) || nm(a, b),
+      status: (a, b) => (ST_ORDER[a.st] - ST_ORDER[b.st]) || (b.isLate - a.isLate) || nm(a, b),
+      shift: (a, b) => (a.e.shift || '').localeCompare(b.e.shift || '') || nm(a, b),
+    };
+    return r.sort(by[S.sort] || nm);
+  }
+
+  /* ============================== CSV ============================== */
+  function currentList() {
+    if (S.q) return searchList();
+    const all = compute();
+    return applyFilters(byMgr(all));
+  }
+
+  function download(lines, prefix) {
+    const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${prefix}_${WH}_${S.type === 'N' ? 'Noche' : 'Dia'}_${iso(S.date)}_${hm(new Date()).replace(':', '')}.csv`;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+  }
+
+  function copyText(txt, msg) {
+    const fallback = () => {
+      const ta = document.createElement('textarea');
+      ta.value = txt; ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+      document.body.appendChild(ta); ta.select();
+      let ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      ta.remove(); toast(ok ? msg : 'No se pudo copiar');
+    };
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(txt).then(() => toast(msg), fallback);
+    else fallback();
+  }
+
+  // Clic = un login por línea · Shift+clic = separados por coma
+  function copyLogins(comma) {
+    const ls = [...new Set(currentList().map(x => x.e.login).filter(Boolean))];
+    if (!ls.length) { toast('No hay logins para copiar'); return; }
+    copyText(ls.join(comma ? ', ' : '\n'), `${ls.length} logins copiados${comma ? ' (con comas)' : ''}`);
+  }
+
+  function mgrStats(all) {
+    const m = new Map();
+    for (const x of all) {
+      if (x.other) continue;
+      const k = x.e.mgr || '';
+      let r = m.get(k);
+      if (!r) { r = { mgr: k, t: 0, ck: 0, none: 0, inn: 0, out: 0, late: 0, nw: 0 }; m.set(k, r); }
+      r.t++;
+      if (x.firstIn) r.ck++;
+      if (x.st === 'none') r.none++;
+      if (x.st === 'in') r.inn++;
+      if (x.st === 'out') r.out++;
+      if (x.isLate) r.late++;
+      if (x.isNew) r.nw++;
+    }
+    const list = [...m.values()].map(r => Object.assign(r, { pct: r.t ? Math.round(r.ck * 100 / r.t) : 0 }));
+    return list.sort((a, b) => (a.pct - b.pct) || (b.t - a.t) || a.mgr.localeCompare(b.mgr));
+  }
+
+  function exportMgrCSV() {
+    const list = mgrStats(compute());
+    if (!list.length) { toast('No hay managers para exportar'); return; }
+    const lines = [['Fecha inicio turno', 'Turno', 'Turnos seleccionados', 'Departamento', 'Manager', 'Roster', 'Con check-in', 'Sin check-in', 'En piso', 'Fuera / break', 'Tarde', 'Nuevos', '% Asistencia'].join(',')];
+    const sel = S.letters.map(l => S.type + l).join(' ');
+    for (const r of list) lines.push([ymd(S.date), SHIFTS[S.type].label, sel, deptName(), r.mgr || '(Sin manager)', r.t, r.ck, r.none, r.inn, r.out, r.late, r.nw, r.pct].map(csvq).join(','));
+    download(lines, 'Managers_' + deptShort());
+    toast(`CSV exportado: ${list.length} managers`);
+  }
+
+  function exportCSV() {
+    if (S.view === 'mgr' && !S.q) return exportMgrCSV();
+    const rows = currentList();
+    if (!rows.length) { toast('No hay filas para exportar'); return; }
+    const H = ['Fecha inicio turno', 'Turno', 'Shift Pattern', 'Employee ID', 'Login', 'Nombre', 'Manager', 'Tipo empleo', 'Puesto',
+      'Estado', 'Check-in', 'Ultima checada', 'Tipo ultima', 'Min vs inicio', 'Tarde', 'Num checadas', 'Checadas', 'Origen', 'Fecha ingreso', 'Dias antiguedad', 'Nuevo', 'Departamento', 'Dept ID'];
+    const q = csvq;
+    const lines = [H.join(',')];
+    for (const x of rows) {
+      lines.push([
+        ymd(S.date), SHIFTS[S.type].label, x.e.shift, x.e.id, x.e.login, x.e.name, x.e.mgr, x.e.type, x.e.job,
+        ST[x.st].label, x.noIn ? 'FALTA IN' : x.firstIn ? dt(x.firstIn) : '', x.last ? dt(x.last.t) : '', x.last ? x.last.type : '',
+        x.late == null ? '' : x.late, x.isLate ? 'Si' : (x.noIn ? 'Falta In' : 'No'), x.ps.length,
+        x.ps.map(p => `${p.type} ${hm(p.t)}`).join(' | '), x.other ? 'Otro turno' : 'Roster',
+        x.e.start || '', x.tenure == null ? '' : x.tenure, x.isNew ? 'Si' : 'No', deptLabel(x.e), x.e.dept || '',
+      ].map(q).join(','));
+    }
+    download(lines, S.q ? 'Busqueda' : 'Roster_' + deptShort());
+    toast(`CSV exportado: ${rows.length} filas`);
+  }
+
+  /* ============================== UI ============================== */
+  const CSS = `
+  :host{all:initial}
+  *{box-sizing:border-box;font-family:"Amazon Ember",system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+  .panel{position:fixed;z-index:2147483000;display:flex;flex-direction:column;background:#0b1220;color:#e2e8f0;border:1px solid #1f2a44;border-radius:14px;box-shadow:0 24px 60px rgba(0,0,0,.45);overflow:hidden;resize:both;min-width:600px;min-height:380px;font-size:13px}
+  .panel.hide,.fab.hide{display:none}
+  .hdr{display:flex;align-items:center;gap:10px;padding:10px 14px;background:linear-gradient(90deg,#111a2e,#18233d);border-bottom:1px solid #1f2a44;cursor:move;user-select:none}
+  .logo{width:32px;height:32px;border-radius:9px;background:#ff9900;color:#111;display:grid;place-items:center;font-weight:900;font-size:16px}
+  .ttl{font-weight:800;font-size:14px;letter-spacing:.2px}
+  .sub2{font-size:11px;color:#94a3b8;margin-top:1px}
+  .sp{flex:1}
+  .ib{background:#1e293b;border:1px solid #2b3a55;color:#e2e8f0;border-radius:8px;height:30px;padding:0 11px;cursor:pointer;font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+  .ib:hover{background:#273449}
+  .ib.pri{background:#ff9900;color:#111;border-color:#ff9900}
+  .ib.pri:hover{background:#ffad33}
+  .ib.on{border-color:#ff9900;color:#ffb84d}
+  .ib.sm{height:24px;padding:0 8px;font-size:11px}
+  .ctr{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid #1f2a44}
+  .seg{display:inline-flex;background:#111a2e;border:1px solid #2b3a55;border-radius:9px;padding:2px}
+  .seg button{background:none;border:0;color:#94a3b8;padding:5px 12px;border-radius:7px;cursor:pointer;font-weight:700;font-size:12px}
+  .seg button.on{background:#ff9900;color:#111}
+  input,select{background:#111a2e;border:1px solid #2b3a55;color:#e2e8f0;border-radius:8px;height:30px;padding:0 9px;font-size:12px;outline:none}
+  input:focus,select:focus{border-color:#ff9900}
+  input[type=date]{color-scheme:dark}
+  input[type=checkbox]{height:auto;accent-color:#ff9900;vertical-align:middle}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;padding:9px 14px;border-bottom:1px solid #1f2a44;align-items:stretch}
+  .chip{min-width:96px;background:#111a2e;border:1px solid #2b3a55;border-radius:10px;padding:6px 9px;cursor:pointer;color:#64748b;user-select:none;transition:all .12s}
+  .chip:hover{border-color:#475569}
+  .chip.on{border-color:#ff9900;color:#e2e8f0;background:#1a2440}
+  .chip .c{font-weight:900;font-size:13px}
+  .chip .n{float:right;font-size:11px;margin-left:8px;font-variant-numeric:tabular-nums}
+  .chipAct{display:flex;flex-direction:column;gap:3px;justify-content:center;margin-left:4px}
+  .bar{height:4px;background:#1f2a44;border-radius:3px;margin-top:6px;overflow:hidden}
+  .bar i{display:block;height:100%;background:linear-gradient(90deg,#16a34a,#4ade80);border-radius:3px}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:8px;padding:10px 14px;border-bottom:1px solid #1f2a44}
+  .kpi{background:#111a2e;border:1px solid #1f2a44;border-radius:10px;padding:8px 10px;cursor:pointer;transition:all .12s}
+  .kpi:hover{border-color:#334155}
+  .kpi.on{border-color:#ff9900;box-shadow:inset 0 0 0 1px #ff9900}
+  .kpi .v{font-size:21px;font-weight:900;font-variant-numeric:tabular-nums;line-height:1.1}
+  .kpi .l{font-size:11px;color:#94a3b8;margin-top:2px}
+  .t-green{color:#4ade80}.t-red{color:#f87171}.t-amber{color:#fbbf24}.t-gray{color:#cbd5e1}.t-violet{color:#c4b5fd}
+  .body{flex:1;overflow:auto;padding:12px 14px}
+  .body::-webkit-scrollbar{width:10px;height:10px}
+  .body::-webkit-scrollbar-thumb{background:#273449;border-radius:6px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px}
+  .card{display:flex;gap:11px;background:#111a2e;border:1px solid #1f2a44;border-left:4px solid #475569;border-radius:12px;padding:9px 10px;transition:transform .1s,border-color .1s}
+  .card:hover{transform:translateY(-1px);border-color:#334155}
+  .st-in{border-left-color:#22c55e!important}.st-none{border-left-color:#ef4444!important}.st-out{border-left-color:#f59e0b!important}.st-left{border-left-color:#64748b!important}
+  .ph{position:relative;width:56px;height:74px;flex:none;border-radius:8px;overflow:hidden;background:#1e293b;display:grid;place-items:center}
+  .ph .ini{font-weight:900;color:#64748b;font-size:15px}
+  .ph img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+  .ph.sm{width:30px;height:40px;border-radius:5px}
+  .ph.sm .ini{font-size:10px}
+  .inf{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+  .nm{color:#f8fafc;font-weight:800;text-decoration:none;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13.5px}
+  .nm:hover{color:#ff9900;text-decoration:underline}
+  .sub{font-size:12px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .copy{cursor:copy;color:#e2e8f0;font-weight:700}
+  .copy:hover{color:#ff9900}
+  .tags{display:flex;gap:4px;flex-wrap:wrap;margin-top:3px}
+  .tag{font-size:10.5px;padding:1px 6px;border-radius:6px;background:#1e293b;color:#cbd5e1;border:1px solid #2b3a55;white-space:nowrap}
+  .tag.code{color:#ffb84d;border-color:#5a4520;background:#231a0b}
+  .ck{text-align:right;display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:none}
+  .pill{font-size:11px;font-weight:800;padding:2px 9px;border-radius:999px;white-space:nowrap}
+  .green{background:rgba(34,197,94,.15);color:#4ade80}
+  .red{background:rgba(239,68,68,.15);color:#f87171}
+  .amber{background:rgba(245,158,11,.16);color:#fbbf24}
+  .gray{background:rgba(100,116,139,.22);color:#cbd5e1}
+  .violet{background:rgba(139,92,246,.2);color:#c4b5fd;border-color:transparent}
+  .tm{font-weight:900;font-size:16px;font-variant-numeric:tabular-nums}
+  .tm small{font-size:10px;color:#94a3b8;font-weight:700;margin-right:3px}
+  .tm2{font-size:11px;color:#94a3b8;font-variant-numeric:tabular-nums}
+  table.tb{width:100%;border-collapse:collapse;font-size:12px;color:#e2e8f0}
+  .tb td,.tb th{font-size:12px}
+  .tb td{color:#e2e8f0}
+  .tb th{position:sticky;top:-12px;background:#111a2e;text-align:left;padding:8px;color:#94a3b8;font-weight:700;border-bottom:1px solid #2b3a55;z-index:1}
+  .tb td{padding:5px 8px;border-bottom:1px solid #182238;white-space:nowrap;vertical-align:middle}
+  .tb tr:hover td{background:#111a2e}
+  .tb .nm{font-size:12.5px;max-width:240px}
+  .mono{font-variant-numeric:tabular-nums;font-weight:700}
+  .ftr{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 14px;border-top:1px solid #1f2a44;color:#94a3b8;font-size:11px;background:#0d1526}
+  .ftr label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+  .ftr input[type=number]{width:52px;height:24px}
+  .ld{position:absolute;inset:0;background:rgba(11,18,32,.72);display:none;place-items:center;z-index:5;font-weight:700;text-align:center}
+  .ld.on{display:grid}
+  .spin{width:30px;height:30px;border:3px solid #2b3a55;border-top-color:#ff9900;border-radius:50%;animation:sp .8s linear infinite;margin:0 auto 10px}
+  @keyframes sp{to{transform:rotate(360deg)}}
+  .err{background:rgba(239,68,68,.12);color:#fca5a5;padding:8px 14px;border-bottom:1px solid #4c1d1d;display:none;font-size:12px}
+  .err.on{display:block}
+  .fab{position:fixed;right:22px;bottom:22px;z-index:2147483000;background:#0b1220;color:#e2e8f0;border:1px solid #ff9900;border-radius:999px;padding:9px 15px;cursor:pointer;box-shadow:0 10px 30px rgba(0,0,0,.4);font-weight:800;font-size:13px;display:flex;gap:8px;align-items:center;user-select:none}
+  .fab:hover{background:#111a2e}
+  .fab b{color:#ff9900}
+  .empty{color:#64748b;text-align:center;padding:50px 10px;font-size:13px}
+  .toast{position:absolute;bottom:54px;left:50%;transform:translateX(-50%);background:#ff9900;color:#111;padding:7px 14px;border-radius:9px;font-weight:800;opacity:0;transition:opacity .2s;pointer-events:none;z-index:6}
+  .toast.on{opacity:1}
+  .t-cyan{color:#67e8f9}
+  .tag.sup{color:#fde68a;border-color:#78350f;background:#2a1a05;font-weight:800}
+  .seg button.sep{margin-left:9px;position:relative}
+  .seg button.sep:before{content:'';position:absolute;left:-6px;top:5px;bottom:5px;width:1px;background:#2b3a55}
+  .msel{position:relative}
+  .mpop{position:absolute;top:36px;left:0;z-index:30;width:310px;background:#0b1220;border:1px solid #2b3a55;border-radius:10px;box-shadow:0 16px 40px rgba(0,0,0,.55);padding:8px;display:flex;flex-direction:column;gap:6px}
+  .mpop.hide{display:none}
+  .mpop input[type=search]{width:100%}
+  .mact{display:flex;gap:6px}
+  .mlist{max-height:300px;overflow:auto;display:flex;flex-direction:column;gap:1px}
+  .mopt{display:flex;align-items:center;gap:8px;padding:5px 6px;border-radius:6px;cursor:pointer;color:#e2e8f0;font-size:12px;user-select:none}
+  .mopt:hover{background:#111a2e}
+  .mopt.on{background:#1a2440}
+  .mopt .mn{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mopt .mc{font-size:11px;color:#94a3b8;font-variant-numeric:tabular-nums}
+  .sbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#1a2440;border:1px solid #ff9900;border-radius:10px;padding:7px 10px;margin-bottom:10px;font-size:12px;color:#e2e8f0}
+  .sbar .ib{margin-left:auto}
+  .sbar small{color:#94a3b8}
+  #qI.act{border-color:#ff9900;box-shadow:0 0 0 1px #ff9900}
+  .tag.ib{color:#93c5fd;border-color:#1e3a8a;background:#0b1a3a;font-weight:800}
+  .tag.ob{color:#f9a8d4;border-color:#831843;background:#2a0b1c;font-weight:800}
+  .seg button .cnt{font-size:10px;opacity:.75;margin-left:4px;font-variant-numeric:tabular-nums}
+  .tag.new{color:#67e8f9;border-color:#155e75;background:#082f3a;font-weight:700}
+  .tb tr.mrow{cursor:pointer}
+  .tb tr.mrow.sel td{background:#1a2440}
+  .tb tfoot td{font-weight:800;border-top:1px solid #2b3a55;background:#0d1526;position:sticky;bottom:-12px}
+  .pbar{display:inline-block;width:110px;height:6px;background:#1f2a44;border-radius:3px;vertical-align:middle;margin-left:8px;overflow:hidden}
+  .pbar i{display:block;height:100%;border-radius:3px}
+  .num{text-align:right;font-variant-numeric:tabular-nums}
+  .hint{color:#64748b;font-size:11px;margin:0 0 8px}
+  `;
+
+  let root, host, toastT;
+  const $ = s => root.querySelector(s);
+
+  function buildUI() {
+    host = document.createElement('div');
+    host.id = 'frd-host';
+    document.body.appendChild(host);
+    root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `<style>${CSS}</style>
+      <div class="fab hide" id="fab" data-act="open" title="Abrir Roster (Alt+R)">👥 <span id="fabTxt">Roster</span></div>
+      <div class="panel hide" id="panel">
+        <div class="hdr" id="hdr">
+          <div class="logo">R</div>
+          <div><div class="ttl">Roster por turno · ${esc(WH)}</div><div class="sub2" id="subT">—</div></div>
+          <div class="sp"></div>
+          <button class="ib" data-act="refresh" title="Actualizar checadas ahora">⟳ Actualizar</button>
+          <button class="ib" data-act="logins" title="Copiar logins de la lista filtrada (Shift+clic = separados por coma)">⧉ Logins</button>
+          <button class="ib pri" data-act="csv" title="Exportar a CSV lo que está filtrado (en vista Managers exporta el resumen)">⇩ CSV</button>
+          <button class="ib" data-act="min" title="Minimizar (Alt+R)">—</button>
+        </div>
+        <div class="err" id="err"></div>
+        <div class="ctr">
+          <div class="seg" id="segT"><button data-type="D">☀ Día</button><button data-type="N">☾ Noche</button></div>
+          <input type="date" id="dateI" title="Fecha de INICIO del turno">
+          <div class="seg" id="segD" title="Filtrar por departamento (Dept ID)"></div>
+          <button class="ib" data-act="auto" id="autoB" title="Volver al turno actual automáticamente">⏱ Auto</button>
+          <input type="search" id="qI" placeholder="Nombre, login, ID o badge · Enter para buscar" style="flex:1;min-width:190px" autocomplete="off" spellcheck="false">
+          <button class="ib pri" data-act="search" title="Buscar (Enter) · Esc para limpiar">🔍 Buscar</button>
+          <div class="msel" id="mgrBox">
+            <button class="ib" data-act="mgrToggle" id="mgrBtn" title="Filtrar por uno o varios managers">👤 Managers ▾</button>
+            <div class="mpop hide" id="mgrPop">
+              <input type="search" id="mgrQ" placeholder="Filtrar managers…" autocomplete="off" spellcheck="false">
+              <div class="mact"><button class="ib sm" data-act="mgrAll" title="Marca todos los managers que se ven en la lista">☑ Marcar visibles</button><button class="ib sm" data-act="mgrClear">✕ Quitar filtro</button></div>
+              <div class="mlist" id="mgrList"></div>
+            </div>
+          </div>
+          <select id="sortS">
+            <option value="name">Orden: Nombre</option>
+            <option value="mgr">Orden: Manager</option>
+            <option value="checkin">Orden: Check-in</option>
+            <option value="status">Orden: Estado</option>
+            <option value="shift">Orden: Turno</option>
+          </select>
+          <div class="seg" id="segV"><button data-view="grid" title="Tarjetas con foto">▦ Tarjetas</button><button data-view="table" title="Tabla compacta">☰ Tabla</button><button data-view="mgr" title="Resumen de asistencia por manager">▤ Managers</button></div>
+        </div>
+        <div class="chips" id="chips"></div>
+        <div class="kpis" id="kpis"></div>
+        <div class="body" id="body"></div>
+        <div class="ftr">
+          <span id="rosterInfo">Roster: —</span>
+          <button class="ib sm" data-act="reroster" title="Volver a descargar el Employee Roster">↻ Recargar roster</button>
+          <label title="Muestra AA de otros turnos (VET, cambios, otras letras) que checaron en esta ventana"><input type="checkbox" id="othersC"> Incluir otros turnos que checaron</label>
+          <label><input type="checkbox" id="autoC"> Auto-actualizar cada ${AUTO_REFRESH_MIN} min</label>
+          <label>Tolerancia <input type="number" id="tolI" min="0" max="120"> min</label>
+          <span class="sp"></span>
+          <span id="winInfo"></span>
+          <span>v${VERSION}</span>
+        </div>
+        <div class="ld" id="ld"><div><div class="spin"></div><div id="ldT">Cargando…</div></div></div>
+        <div class="toast" id="toast"></div>
+      </div>`;
+
+    // Foto no disponible -> se queda la inicial
+    root.addEventListener('error', ev => { const t = ev.target; if (t && t.tagName === 'IMG') t.style.display = 'none'; }, true);
+
+    root.addEventListener('click', onClick);
+    const qI = $('#qI');
+    qI.addEventListener('keydown', ev => {
+      ev.stopPropagation();                       // que FCLM no capture las teclas
+      if (ev.key === 'Enter') { ev.preventDefault(); applySearch(); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); clearSearch(); }
+    });
+    qI.addEventListener('keyup', ev => ev.stopPropagation());
+    qI.addEventListener('keypress', ev => ev.stopPropagation());
+    qI.addEventListener('input', () => { if (!qI.value.trim() && S.q) clearSearch(); });
+    // Multi-manager
+    const mQ = $('#mgrQ');
+    mQ.addEventListener('input', renderMgrList);
+    ['keydown', 'keyup', 'keypress'].forEach(t => mQ.addEventListener(t, ev => {
+      ev.stopPropagation();
+      if (t === 'keydown' && ev.key === 'Escape') { ev.preventDefault(); $('#mgrPop').classList.add('hide'); }
+    }));
+    root.addEventListener('change', ev => {
+      const t = ev.target;
+      if (!t || !t.dataset || t.dataset.mchk === undefined) return;
+      const m = t.dataset.mchk;
+      if (t.checked) { if (!S.mgrs.includes(m)) S.mgrs.push(m); }
+      else S.mgrs = S.mgrs.filter(x => x !== m);
+      clearSearch(true); render();
+    });
+    document.addEventListener('mousedown', ev => {
+      const box = $('#mgrBox'); if (!box) return;
+      if (!ev.composedPath().includes(box)) $('#mgrPop').classList.add('hide');
+    }, true);
+    $('#sortS').addEventListener('change', ev => { S.sort = ev.target.value; save(); render(); });
+    $('#dateI').addEventListener('change', ev => { if (!ev.target.value) return; S.date = parseISO(ev.target.value); S.manual = true; loadAtt(true); });
+    $('#othersC').addEventListener('change', ev => { S.others = ev.target.checked; if (!S.others && S.status === 'other') S.status = 'all'; save(); render(); });
+    $('#autoC').addEventListener('change', ev => { S.auto = ev.target.checked; save(); });
+    $('#tolI').addEventListener('change', ev => { S.tol = clamp(parseInt(ev.target.value, 10) || 0, 0, 120); save(); render(); });
+
+    // Arrastrar
+    $('#hdr').addEventListener('mousedown', ev => {
+      if (ev.button !== 0 || ev.target.closest('button,input,select,a')) return;
+      const p = $('#panel'), r = p.getBoundingClientRect(), ox = ev.clientX - r.left, oy = ev.clientY - r.top;
+      const mv = e2 => { S.x = e2.clientX - ox; S.y = e2.clientY - oy; place(); };
+      const up = () => { window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); save(); };
+      window.addEventListener('mousemove', mv); window.addEventListener('mouseup', up);
+      ev.preventDefault();
+    });
+    // Redimensionar (guardar tamaño)
+    let rT;
+    new ResizeObserver(() => {
+      const p = $('#panel'); if (!p.offsetWidth) return;
+      clearTimeout(rT); rT = setTimeout(() => { S.w = p.offsetWidth; S.h = p.offsetHeight; save(); }, 300);
+    }).observe($('#panel'));
+    window.addEventListener('resize', () => { if (!S.min) place(); });
+    document.addEventListener('keydown', ev => { if (ev.altKey && (ev.code === 'KeyR' || ev.key === 'r')) { ev.preventDefault(); toggleMin(); } });
+  }
+
+  function place() {
+    const p = $('#panel');
+    const w = clamp(S.w, 600, Math.max(600, innerWidth - 10)), h = clamp(S.h, 380, Math.max(380, innerHeight - 10));
+    if (S.x == null) S.x = innerWidth - w - 20;
+    S.x = clamp(S.x, 0, Math.max(0, innerWidth - 140));
+    S.y = clamp(S.y, 0, Math.max(0, innerHeight - 50));
+    Object.assign(p.style, { left: S.x + 'px', top: S.y + 'px', width: w + 'px', height: h + 'px' });
+  }
+
+  function showState() {
+    $('#panel').classList.toggle('hide', S.min);
+    $('#fab').classList.toggle('hide', !S.min);
+    if (!S.min) place();
+  }
+
+  function toggleMin(force) {
+    S.min = typeof force === 'boolean' ? force : !S.min;
+    save(); showState();
+    if (!S.min) {
+      ensureLoaded().then(() => {
+        if (D.att && Date.now() - D.att.ts > ATT_CACHE_MIN * 60000) loadAtt(true); else render();
+      });
+    }
+  }
+
+  function onClick(ev) {
+    const t = ev.target.closest('[data-act],[data-type],[data-view],[data-letter],[data-kpi],[data-copy],[data-preset],[data-mgr],[data-dept]');
+    if (!t) return;
+    const d = t.dataset;
+    if (d.copy !== undefined) {
+      ev.preventDefault();
+      if (d.copy) copyText(d.copy, 'Login copiado: ' + d.copy);
+      return;
+    }
+    if (S.q && (d.kpi || d.letter || d.dept || d.type || d.preset || d.view === 'mgr')) clearSearch(true);
+    if (d.mgr !== undefined) {
+      if (!d.mgr) return;
+      if (ev.ctrlKey || ev.metaKey) {           // Ctrl+clic: agrega/quita de la selección sin salir de la vista
+        S.mgrs = S.mgrs.includes(d.mgr) ? S.mgrs.filter(x => x !== d.mgr) : S.mgrs.concat(d.mgr);
+        render(); return;
+      }
+      S.mgrs = [d.mgr]; S.view = S.prevView || 'grid'; save(); render();
+      toast('Filtrando: ' + fmtName(d.mgr));
+      return;
+    }
+    if (d.type) { if (S.type !== d.type) { S.type = d.type; S.date = defaultDate(d.type); S.manual = true; S.mgrs = []; loadAtt(true); } return; }
+    if (d.dept) { if (S.dept !== d.dept) { S.dept = d.dept; save(); render(); } return; }
+    if (d.view) { if (d.view === 'mgr' && S.view !== 'mgr') S.prevView = S.view; S.view = d.view; save(); render(); return; }
+    if (d.letter) {
+      const i = S.letters.indexOf(d.letter);
+      if (i >= 0) S.letters.splice(i, 1); else S.letters.push(d.letter);
+      save(); render(); return;
+    }
+    if (d.preset) {
+      if (d.preset === 'def') S.letters = DEFAULT_LETTERS.slice();
+      else if (d.preset === 'none') S.letters = [];
+      else S.letters = [...new Set(D.roster.filter(e => code2(e)[0] === S.type).map(e => code2(e)[1]).filter(Boolean))];
+      save(); render(); return;
+    }
+    if (d.kpi) { S.status = (S.status === d.kpi || d.kpi === 'all') ? 'all' : d.kpi; if (S.view === 'mgr') S.view = S.prevView || 'grid'; save(); render(); return; }
+    switch (d.act) {
+      case 'open': toggleMin(false); break;
+      case 'min': toggleMin(true); break;
+      case 'refresh': loadAtt(true); break;
+      case 'csv': exportCSV(); break;
+      case 'mgrToggle': toggleMgrPop(); break;
+      case 'mgrClear': S.mgrs = []; clearSearch(true); render(); break;
+      case 'mgrAll': {
+        const q = norm($('#mgrQ').value);
+        const vis = [...(D.mgrCounts || new Map()).keys()].filter(m => !q || norm(m).includes(q));
+        S.mgrs = [...new Set(S.mgrs.concat(vis))]; clearSearch(true); render(); break;
+      }
+      case 'search': applySearch(); break;
+      case 'clearq': clearSearch(); break;
+      case 'logins': copyLogins(ev.shiftKey); break;
+      case 'reroster': loadRoster(true).then(() => render()); break;
+      case 'auto': { const s = detectShift(); S.type = s.type; S.date = s.date; S.manual = false; S.mgrs = []; loadAtt(true); break; }
+    }
+  }
+
+  function busy(msg) { if (!root) return; $('#ld').classList.toggle('on', !!msg); if (msg) $('#ldT').textContent = msg; }
+  function setErr(msg) { if (!root) return; const e = $('#err'); e.textContent = msg ? '⚠ ' + msg : ''; e.classList.toggle('on', !!msg); }
+  function toast(msg) {
+    if (!root) return; const t = $('#toast'); t.textContent = msg; t.classList.add('on');
+    clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 1800);
+  }
+
+  function renderDept() {
+    const sel = new Set(S.letters.map(l => S.type + l));
+    const cnt = { ops: 0, ib: 0, ob: 0, sup: 0, other: 0 };
+    for (const e of D.roster) {
+      if (!sel.has(code2(e))) continue;
+      const g = grpOf(e);
+      cnt[g]++;
+      if (GROUPS[g] && GROUPS[g].ops) cnt.ops++;
+    }
+    const opts = [
+      ['ops', 'Operaciones', 'HC disponible para Operaciones: Inbound + Outbound'],
+      ['ib', 'Inbound', 'Dept ' + codesOf('ib')],
+      ['ob', 'Outbound', 'Dept ' + codesOf('ob')],
+      ['sup', 'Support', 'FC Support · Dept ' + codesOf('sup') + ' · NO cuenta en el HC de Operaciones'],
+      ['other', 'Otros', 'Dept IDs sin clasificar · NO cuentan en el HC de Operaciones'],
+    ];
+    $('#segD').innerHTML = opts.map(([k, l, t]) =>
+      `<button data-dept="${k}" class="${S.dept === k ? 'on' : ''}${k === 'sup' ? ' sep' : ''}" title="${esc(t)}">${l}<span class="cnt">${cnt[k]}</span></button>`).join('');
+  }
+
+  function toggleMgrPop() {
+    const pop = $('#mgrPop'), open = pop.classList.contains('hide');
+    pop.classList.toggle('hide', !open);
+    if (!open) return;
+    const pr = $('#panel').getBoundingClientRect(), br = $('#mgrBox').getBoundingClientRect();
+    const right = br.left + 310 > pr.right - 8;
+    pop.style.left = right ? 'auto' : '0'; pop.style.right = right ? '0' : 'auto';
+    renderMgrList();
+    setTimeout(() => $('#mgrQ').focus(), 0);
+  }
+
+  function renderMgrList() {
+    const cs = D.mgrCounts || new Map(), q = norm($('#mgrQ').value);
+    const box = $('#mgrList'), st = box.scrollTop;
+    const ms = [...cs.keys()].sort((a, b) => a.localeCompare(b)).filter(m => !q || norm(m).includes(q));
+    box.innerHTML = ms.length ? ms.map(m => {
+      const c = cs.get(m), on = S.mgrs.includes(m);
+      return `<label class="mopt ${on ? 'on' : ''}" title="${esc(fmtName(m))}: ${c.ck} con check-in de ${c.t}"><input type="checkbox" data-mchk="${esc(m)}" ${on ? 'checked' : ''}><span class="mn">${esc(fmtName(m))}</span><span class="mc">${c.ck}/${c.t}</span></label>`;
+    }).join('') : `<div class="empty" style="padding:14px">Sin managers</div>`;
+    box.scrollTop = st;
+    const n = S.mgrs.length, b = $('#mgrBtn');
+    b.textContent = n === 0 ? `👤 Managers: Todos (${cs.size}) ▾` : n === 1 ? `👤 ${fmtName(S.mgrs[0])} ▾` : `👤 ${n} managers ▾`;
+    b.classList.toggle('on', n > 0);
+    b.title = n ? 'Seleccionados: ' + S.mgrs.map(fmtName).join(' · ') : 'Filtrar por uno o varios managers';
+  }
+
+  function syncCtl() {
+    root.querySelectorAll('#segT button').forEach(b => b.classList.toggle('on', b.dataset.type === S.type));
+    root.querySelectorAll('#segV button').forEach(b => b.classList.toggle('on', b.dataset.view === S.view));
+    $('#dateI').value = iso(S.date);
+    $('#autoB').classList.toggle('on', !S.manual);
+    $('#sortS').value = S.sort;
+    $('#othersC').checked = S.others;
+    $('#autoC').checked = S.auto;
+    $('#tolI').value = S.tol;
+  }
+
+  function renderChips() {
+    const P = S.type, stats = {}, ms = mgrSet();
+    for (const e of D.roster) {
+      const c = code2(e);
+      if (c[0] !== P || !c[1]) continue;
+      if (ms && !ms.has(e.mgr)) continue;
+      if (!matchDept(e)) continue;
+      const s = stats[c[1]] || (stats[c[1]] = { t: 0, k: 0 });
+      s.t++;
+      const a = D.attMap.get(e.id);
+      if (a && a.punches.some(p => p.type === 'In')) s.k++;
+    }
+    const extra = Object.keys(stats).filter(l => !DEFAULT_LETTERS.includes(l)).sort();
+    const letters = [...DEFAULT_LETTERS, ...extra];
+    $('#chips').innerHTML = letters.map(L => {
+      const s = stats[L] || { t: 0, k: 0 }, pct = s.t ? Math.round(s.k * 100 / s.t) : 0, on = S.letters.includes(L);
+      return `<div class="chip ${on ? 'on' : ''}" data-letter="${esc(L)}" title="${P}${esc(L)}: ${s.k} con check-in de ${s.t} en roster (${pct}%)">
+        <span class="c">${P}${esc(L)}</span><span class="n">${s.k}/${s.t}</span><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+    }).join('') + `<div class="chipAct"><button class="ib sm" data-preset="def">Base (6)</button><button class="ib sm" data-preset="all">Todos</button></div>`;
+  }
+
+  function renderKpis(base) {
+    const ros = base.filter(x => !x.other);
+    const cnt = f => base.filter(f).length;
+    const c = {
+      all: base.length, checked: cnt(x => x.firstIn), none: cnt(x => x.st === 'none'), in: cnt(x => x.st === 'in'),
+      out: cnt(x => x.st === 'out'), left: cnt(x => x.st === 'left'), late: cnt(x => x.isLate), noin: cnt(x => x.noIn), nw: cnt(x => x.isNew), other: cnt(x => x.other),
+    };
+    const pct = ros.length ? Math.round(ros.filter(x => x.firstIn).length * 100 / ros.length) : 0;
+    const K = [
+      ['all', `HC ${deptShort()}`, '', c.all], ['checked', 'Con check-in', 'green', c.checked], ['none', 'Sin check-in', 'red', c.none],
+      ['in', 'En piso', 'green', c.in], ['out', 'Fuera / break', 'amber', c.out], ['left', 'Salieron', 'gray', c.left],
+      ['late', `Tarde (>${S.tol} min)`, 'red', c.late], ['noin', 'Falta In', 'amber', c.noin], ['new', `Nuevos (<${NEW_DAYS}d)`, 'cyan', c.nw],
+    ];
+    if (S.others) K.push(['other', 'Otros turnos', 'violet', c.other]);
+    $('#kpis').innerHTML = K.map(([k, l, cls, v]) =>
+      `<div class="kpi ${S.status === k ? 'on' : ''}" data-kpi="${k}" title="Filtrar: ${esc(l)}"><div class="v ${cls ? 't-' + cls : ''}">${v}</div><div class="l">${esc(l)}</div></div>`).join('') +
+      `<div class="kpi" data-kpi="all" title="% del roster seleccionado con check-in"><div class="v t-amber">${pct}%</div><div class="l">Asistencia roster</div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+    return { c, pct, ros: ros.length };
+  }
+
+  const deptTag = e => { const d = deptInfo(e); return d ? `<span class="tag ${d.cls}" title="Dept ${esc(e.dept)}${e.job ? ' · ' + esc(e.job) : ''}">${d.short}</span>` : (e.dept ? `<span class="tag" title="Dept ${esc(e.dept)}">${esc(e.dept)}</span>` : ''); };
+  const newTag = x => x.isNew ? `<span class="tag new" title="Ingreso: ${esc(x.e.start)}">Nuevo · ${Math.max(0, x.tenure)}d</span>` : '';
+
+  function mgrHTML(all) {
+    const list = mgrStats(all);
+    if (!list.length) return `<div class="empty">Sin managers para los turnos seleccionados.</div>`;
+    const T = list.reduce((a, r) => { for (const k of ['t', 'ck', 'none', 'inn', 'out', 'late', 'nw']) a[k] += r[k]; return a; }, { t: 0, ck: 0, none: 0, inn: 0, out: 0, late: 0, nw: 0 });
+    const tp = T.t ? Math.round(T.ck * 100 / T.t) : 0;
+    const col = p => p >= 90 ? '#22c55e' : p >= 70 ? '#f59e0b' : '#ef4444';
+    const cell = p => `<span class="mono" style="color:${col(p)}">${p}%</span><span class="pbar"><i style="width:${p}%;background:${col(p)}"></i></span>`;
+    return `<p class="hint">Ordenado de menor a mayor asistencia · clic: ver su gente · Ctrl+clic: seleccionar varios · solo roster de ${S.letters.map(l => S.type + l).join(', ')} · ${esc(deptName())}</p>
+      <table class="tb"><thead><tr><th>Manager</th><th class="num">Roster</th><th class="num">Con check-in</th><th class="num">Sin check-in</th><th class="num">En piso</th><th class="num">Fuera</th><th class="num">Tarde</th><th class="num">Nuevos</th><th>Asistencia</th></tr></thead><tbody>${
+      list.map(r => `<tr class="mrow ${r.mgr && S.mgrs.includes(r.mgr) ? 'sel' : ''}" ${r.mgr ? `data-mgr="${esc(r.mgr)}"` : ''} title="${r.mgr ? 'Clic: ver la gente de ' + esc(fmtName(r.mgr)) + ' · Ctrl+clic: agregar a la selección' : ''}">
+        <td><b>${esc(fmtName(r.mgr) || '(Sin manager)')}</b></td><td class="num">${r.t}</td><td class="num t-green">${r.ck}</td>
+        <td class="num ${r.none ? 't-red' : ''}">${r.none}</td><td class="num">${r.inn}</td><td class="num ${r.out ? 't-amber' : ''}">${r.out}</td>
+        <td class="num ${r.late ? 't-red' : ''}">${r.late}</td><td class="num ${r.nw ? 't-cyan' : ''}">${r.nw}</td><td>${cell(r.pct)}</td></tr>`).join('')
+      }</tbody><tfoot><tr><td>Total (${list.length})</td><td class="num">${T.t}</td><td class="num">${T.ck}</td><td class="num">${T.none}</td><td class="num">${T.inn}</td><td class="num">${T.out}</td><td class="num">${T.late}</td><td class="num">${T.nw}</td><td>${cell(tp)}</td></tr></tfoot></table>`;
+  }
+
+  function lateHTML(x) {
+    if (x.noIn) return `<span class="pill amber" title="La primera checada del turno fue un Out: falta el In de entrada">Falta In</span>`;
+    if (x.late == null) return '';
+    if (x.isLate) return `<span class="pill red">Tarde +${x.late}m</span>`;
+    if (x.late <= 0) return `<span class="pill green">A tiempo</span>`;
+    return `<span class="pill gray">+${x.late}m</span>`;
+  }
+
+  function cardHTML(x) {
+    const e = x.e;
+    const outLine = (x.last && x.last.type === 'Out') ? `<div class="tm2">Out ${hm(x.last.t)}</div>` : '';
+    return `<div class="card st-${x.st}">
+      <div class="ph"><span class="ini">${esc(initials(e.name))}</span><img loading="lazy" src="${PHOTO(e.id)}" alt=""></div>
+      <div class="inf">
+        <a class="nm" href="${tdLink(e.id)}" target="_blank" title="Abrir Time Details">${esc(fmtName(e.name))}</a>
+        <div class="sub"><span class="copy" data-copy="${esc(e.login)}" title="Clic para copiar login">${esc(e.login || '—')}</span> · ${esc(e.id)}</div>
+        <div class="sub" title="Manager">👤 ${esc(fmtName(e.mgr) || '—')}</div>
+        <div class="tags"><span class="tag code">${esc(e.shift || '—')}</span>${deptTag(e)}${newTag(x)}${e.type ? `<span class="tag">${esc(e.type)}</span>` : ''}${x.other ? '<span class="tag violet">Otro turno</span>' : ''}</div>
+      </div>
+      <div class="ck">
+        <span class="pill ${ST[x.st].cls}">${ST[x.st].label}</span>
+        <div class="tm">${x.noIn ? `<small>OUT</small>${hm(x.firstIn)}` : x.firstIn ? `<small>IN</small>${hm(x.firstIn)}` : '—'}</div>
+        ${outLine}${lateHTML(x)}
+      </div>
+    </div>`;
+  }
+
+  function tableHTML(list) {
+    return `<table class="tb"><thead><tr><th></th><th>Nombre</th><th>Login</th><th>Employee ID</th><th>Manager</th><th>Turno</th><th>Check-in</th><th>Última</th><th>Estado</th><th>vs inicio</th></tr></thead><tbody>${
+      list.map(x => {
+        const e = x.e;
+        return `<tr>
+          <td><div class="ph sm"><span class="ini">${esc(initials(e.name))}</span><img loading="lazy" src="${PHOTO(e.id)}" alt=""></div></td>
+          <td><a class="nm" target="_blank" href="${tdLink(e.id)}">${esc(fmtName(e.name))}</a></td>
+          <td><span class="copy" data-copy="${esc(e.login)}">${esc(e.login || '—')}</span></td>
+          <td>${esc(e.id)}</td>
+          <td>${esc(fmtName(e.mgr))}</td>
+          <td><span class="tag code">${esc(e.shift)}</span> ${deptTag(e)} ${newTag(x)}${x.other ? ' <span class="tag violet">Otro</span>' : ''}</td>
+          <td class="mono">${x.noIn ? 'Falta In' : x.firstIn ? hm(x.firstIn) : '—'}</td>
+          <td class="mono">${x.last ? `${x.last.type} ${hm(x.last.t)}` : '—'}</td>
+          <td><span class="pill ${ST[x.st].cls}">${ST[x.st].label}</span></td>
+          <td>${lateHTML(x)}</td></tr>`;
+      }).join('')}</tbody></table>`;
+  }
+
+  function render() {
+    if (!root) return;
+    normDept();
+    if (S.q && S.view === 'mgr') S.view = S.prevView || 'grid';
+    syncCtl();
+    $('#qI').classList.toggle('act', !!S.q);
+    renderDept();
+    const all = compute();
+
+    // Managers
+    const mc = new Map();
+    for (const x of all) {
+      if (!x.e.mgr) continue;
+      const c = mc.get(x.e.mgr) || { t: 0, ck: 0 };
+      c.t++; if (x.firstIn) c.ck++;
+      mc.set(x.e.mgr, c);
+    }
+    D.mgrCounts = mc;
+    S.mgrs = S.mgrs.filter(m => mc.has(m));       // quita managers que ya no aplican al turno/depto
+    renderMgrList();
+
+    const base = byMgr(all);
+    renderChips();
+    const k = renderKpis(base);
+    const list = S.q ? searchList() : applyFilters(base);
+
+    const body = $('#body'), st = body.scrollTop;
+    if (S.q && D.roster.length) {
+      const bar = `<div class="sbar">🔍 <b>${list.length}</b> resultado${list.length === 1 ? '' : 's'} para “${esc(S.q)}” <small>· busca en todo el roster por nombre, login, ID o badge (ignora turno, depto, estado y manager)</small><button class="ib sm" data-act="clearq">✕ Limpiar</button></div>`;
+      body.innerHTML = bar + (list.length
+        ? (S.view === 'table' ? tableHTML(list) : `<div class="grid">${list.map(cardHTML).join('')}</div>`)
+        : `<div class="empty">Nadie coincide con “${esc(S.q)}”. Prueba con el login completo, el Employee ID o el inicio del nombre/apellido.</div>`);
+    }
+    else if (!D.roster.length) body.innerHTML = `<div class="empty">Roster no cargado. Usa “↻ Recargar roster”.</div>`;
+    else if (!S.letters.length) body.innerHTML = `<div class="empty">Selecciona al menos un turno (chips de arriba).</div>`;
+    else if (S.view === 'mgr') body.innerHTML = mgrHTML(all);
+    else if (!list.length) body.innerHTML = `<div class="empty">Sin resultados con los filtros actuales.</div>`;
+    else body.innerHTML = S.view === 'table' ? tableHTML(list) : `<div class="grid">${list.map(cardHTML).join('')}</div>`;
+    body.scrollTop = st;
+
+    const s = SHIFTS[S.type];
+    $('#subT').textContent = `${s.label} · inicio ${ymd(S.date)}${S.manual ? ' (manual)' : ''} · ${S.q ? 'Búsqueda' : deptName()}${S.mgrs.length && !S.q ? ` · ${S.mgrs.length} manager${S.mgrs.length === 1 ? '' : 's'}` : ''} · mostrando ${list.length} de ${base.length} · checadas ${D.att ? hm(new Date(D.att.ts)) : '—'}`;
+    $('#rosterInfo').textContent = `Roster: ${D.roster.length} AA · cargado ${D.rosterTs ? fmtTs(D.rosterTs) : '—'}`;
+    $('#winInfo').textContent = D.att ? `Ventana checadas: ${dt(new Date(D.att.from))} → ${dt(new Date(D.att.to))}` : '';
+    $('#fabTxt').innerHTML = `Roster ${S.type === 'N' ? '☾' : '☀'} ${esc(deptShort())} <b>${k.c.checked}</b>/${k.ros} · ${k.pct}%`;
+  }
+
+  /* ============================== CICLO ============================== */
+  function tick() {
+    if (!D.loaded) return;
+    if (!S.manual) {
+      const s = detectShift();
+      if (s.type !== S.type || s.date.getTime() !== S.date.getTime()) { S.type = s.type; S.date = s.date; S.mgrs = []; loadAtt(true); return; }
+    }
+    if (S.auto && !S.min && !document.hidden && D.att && Date.now() - D.att.ts > AUTO_REFRESH_MIN * 60000) loadAtt(true);
+  }
+
+  function init() {
+    const s = detectShift(); S.type = s.type; S.date = s.date;
+    buildUI();
+    // Roster en caché (si existe) para que la pastilla muestre algo sin descargar
+    const c = store.get('roster_' + WH, null);
+    if (c && c.list) setRoster(c);
+    const a = store.get('att_' + WH, null);
+    if (a && a.key === `${S.type}_${iso(S.date)}`) { D.att = a; D.attMap = buildAttMap(a); }
+    showState();
+    render();
+    if (!S.min) ensureLoaded();
+    setInterval(tick, 60000);
+  }
+
+  if (document.body) init(); else window.addEventListener('DOMContentLoaded', init);
+})();
