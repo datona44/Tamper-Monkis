@@ -1,10 +1,13 @@
 // ==UserScript==
 // @name         FCLM Roster Dashboard (Turnos N/D)
 // @namespace    https://fclm-portal.amazon.com/
-// @version      1.6.0
+// @version      1.8.0
 // @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
 // @author       datonat
 // @match        https://fclm-portal.amazon.com/*
+// @match        https://fclm-portal-iad.iad.proxy.amazon.com/*
+// @match        https://fclm-portal-dub.dub.proxy.amazon.com/*
+// @match        https://fclm-portal-nrt.nrt.proxy.amazon.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_xmlhttpRequest
@@ -15,6 +18,9 @@
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @noframes
 // ==/UserScript==
+// CHANGELOG v1.8.0: Controles compactos (⚙ Más), barra de filtros activos con Restablecer, agrupar tarjetas y nombre de área en cada grupo copiado (plan Zone RA + CSV).
+// CHANGELOG v1.7.1: Funciona también en las URLs regionales de FCLM (iad / dub / nrt).
+// CHANGELOG v1.7.0: Modo Seleccionar para copiar varios logins (Zone RA) y palomita ✓ de "ya usado" por turno.
 // CHANGELOG v1.6.0: Nuevos: ordenar por antigüedad (menos días ↔ más días) con un clic.
 // CHANGELOG v1.5.0: Banner de actualización cuando hay una versión nueva en GitHub · botón "Buscar actualización".
 // CHANGELOG v1.4.1: Actualización automática desde GitHub.
@@ -26,7 +32,7 @@
   if (window.top !== window.self) return;
 
   /* ============================== CONFIG ============================== */
-  const VERSION = '1.6.0';
+  const VERSION = '1.8.0';
   const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
   const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
   const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
@@ -46,6 +52,7 @@
     sup: { label: 'Support',  short: 'SUP', cls: 'sup', ops: false },
   };
   const DEPT_KEYS = ['ops', 'ib', 'ob', 'sup', 'other'];
+  const GROUP_BY = { none: 'Sin agrupar', mgr: 'Manager', status: 'Estado', shift: 'Turno', dept: 'Departamento', area: 'Área Zone RA' };
   const NEW_DAYS = 30;                                       // AA "Nuevo" si ingresó hace menos de N días
   // [offsetDía, hora, minuto] relativo a la FECHA DE INICIO del turno
   const SHIFTS = {
@@ -79,12 +86,12 @@
   const DEF = {
     min: false, x: null, y: 70, w: 1080, h: 700,
     letters: DEFAULT_LETTERS.slice(), status: 'all', sort: 'name', view: 'grid',
-    others: false, auto: true, tol: 5, dept: 'ops',
+    others: false, auto: true, tol: 5, dept: 'ops', hideUsed: false, sep: 'nl', group: 'none', more: false, area: '',
   };
-  const S = Object.assign({}, DEF, store.get('ui', {}), { type: 'D', date: new Date(), manual: false, mgrs: [], q: '' });
+  const S = Object.assign({}, DEF, store.get('ui', {}), { type: 'D', date: new Date(), manual: false, mgrs: [], q: '', selMode: false, sel: new Set(), collapsed: new Set() });
   const save = () => store.set('ui', {
     min: S.min, x: S.x, y: S.y, w: S.w, h: S.h, letters: S.letters, status: S.status,
-    sort: S.sort, view: S.view, others: S.others, auto: S.auto, tol: S.tol, dept: S.dept,
+    sort: S.sort, view: S.view, others: S.others, auto: S.auto, tol: S.tol, dept: S.dept, hideUsed: S.hideUsed, sep: S.sep, group: S.group, more: S.more, area: S.area,
   });
   const D = { roster: [], rosterTs: 0, byId: new Map(), att: null, attMap: new Map(), loaded: false, reqId: 0 };
 
@@ -330,6 +337,28 @@
     return rows;
   }
 
+  /* ---------- Marcas "ya usado" (Zone RA), por turno: tipo + fecha de inicio ---------- */
+  const usedKey = () => `${S.type}_${iso(S.date)}`;
+  function refreshUsed() { D.used = (store.get('used_' + WH, {})[usedKey()]) || {}; }
+  const isUsed = id => !!(D.used && D.used[id]);
+  // Valor guardado: { t: timestamp, a: área Zone RA } (versiones anteriores guardaban solo el número)
+  const usedInfo = id => { const v = D.used && D.used[id]; if (!v) return null; return typeof v === 'number' ? { t: v, a: '' } : { t: v.t || 0, a: v.a || '' }; };
+  function knownAreas() {
+    const all = store.get('used_' + WH, {}), set = new Set();
+    for (const k in all) for (const id in all[k]) { const v = all[k][id]; if (v && typeof v === 'object' && v.a) set.add(v.a); }
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }
+  function setUsed(ids, on, area) {
+    const all = store.get('used_' + WH, {}), k = usedKey(), m = all[k] || {};
+    for (const id of ids) { if (!id) continue; if (on) m[id] = { t: Date.now(), a: String(area || '').trim() }; else delete m[id]; }
+    all[k] = m;
+    const lim = Date.now() - 7 * 86400000;                      // conserva solo los últimos 7 días
+    for (const key of Object.keys(all)) { const dd = parseISO(key.split('_')[1] || ''); if (!dd || dd.getTime() < lim) delete all[key]; }
+    store.set('used_' + WH, all);
+    refreshUsed();
+  }
+  const SEPS = { nl: { j: '\n', l: 'Una por línea' }, comma: { j: ', ', l: 'Coma' }, space: { j: ' ', l: 'Espacio' } };
+
   /* ---------- Búsqueda: solo nombre / login / Employee ID / badge ---------- */
   const norm = v => String(v == null ? '' : v).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
   const nameWords = v => norm(v).split(/[\s,.\-]+/).filter(Boolean);
@@ -394,6 +423,8 @@
       if (s === 'noin' && !x.noIn) return false;
       if (s === 'new' && !x.isNew) return false;
       if (s === 'other' && !x.other) return false;
+      if (s === 'used' && !isUsed(x.e.id)) return false;
+      if (S.hideUsed && s !== 'used' && !S.q && isUsed(x.e.id)) return false;
       return true;
     });
     const nm = (a, b) => a.e.name.localeCompare(b.e.name);
@@ -411,6 +442,7 @@
 
   /* ============================== CSV ============================== */
   function currentList() {
+    refreshUsed();
     if (S.q) return searchList();
     const all = compute();
     return applyFilters(byMgr(all));
@@ -442,6 +474,69 @@
     const ls = [...new Set(currentList().map(x => x.e.login).filter(Boolean))];
     if (!ls.length) { toast('No hay logins para copiar'); return; }
     copyText(ls.join(comma ? ', ' : '\n'), `${ls.length} logins copiados${comma ? ' (con comas)' : ''}`);
+  }
+
+  function pickVisible() {
+    const vis = currentList().filter(x => x.e.login && !isUsed(x.e.id));
+    vis.forEach(x => S.sel.add(x.e.id));
+    toast(vis.length ? `${vis.length} seleccionados` : 'No hay AA disponibles para seleccionar');
+  }
+
+  function copySelected() {
+    if (!S.sel.size) { toast('Selecciona AA primero'); return; }
+    const order = currentList().map(x => x.e.id).filter(id => S.sel.has(id));
+    const ids = [...new Set(order.concat([...S.sel]))];
+    const logins = ids.map(id => (D.byId.get(id) || {}).login).filter(Boolean);
+    if (!logins.length) { toast('Los seleccionados no tienen login'); return; }
+    const ai = $('#areaI'); if (ai) { S.area = ai.value.trim(); save(); }
+    copyText(logins.join(SEPS[S.sep].j), `${logins.length} logins copiados${S.area ? ' → ' + S.area : ' y marcados ✓'}`);
+    setUsed(ids, true, S.area);
+    S.sel.clear();
+    render();
+  }
+
+  const copyLabel = () => `⧉ Copiar ${S.sel.size || ''} ${S.area ? '→ ' + S.area : 'y marcar ✓'}`;
+
+  function renderSelBar(list) {
+    const bar = $('#selbar');
+    const used = Object.keys(D.used || {}).length;
+    bar.classList.toggle('hide', !S.selMode);
+    if (!S.selMode) return;
+    const ae = root.activeElement, keep = ae && ae.id === 'areaI' ? [ae.selectionStart, ae.selectionEnd] : null;
+    const avail = list.filter(x => x.e.login && !isUsed(x.e.id)).length;
+    bar.innerHTML = `
+      <span class="cnt">☑ <b>${S.sel.size}</b> seleccionados</span>
+      <span class="muted">· ✓ ${used} usados · ${avail} disponibles</span>
+      <label class="areaL" title="Nombre del área o estación en Zone RA (ej. Estiba, CtC). Se guarda en la ✓ de cada AA que copies">📍 Área
+        <input id="areaI" list="areaDL" value="${esc(S.area)}" placeholder="ej. Estiba" autocomplete="off" spellcheck="false">
+        <datalist id="areaDL">${knownAreas().map(a => `<option value="${esc(a)}">`).join('')}</datalist></label>
+      <label title="Formato al copiar">Pegar como <select id="sepS">${Object.entries(SEPS).map(([k, v]) => `<option value="${k}" ${S.sep === k ? 'selected' : ''}>${v.l}</option>`).join('')}</select></label>
+      <span class="sp"></span>
+      <button class="ib sm ${S.hideUsed ? 'on' : ''}" data-act="hideUsed" title="Ocultar de la lista a los AA ya usados">${S.hideUsed ? '👁 Mostrar usados' : '🙈 Ocultar usados'}</button>
+      <button class="ib sm" data-act="pickVis" title="Seleccionar todos los de la lista que no están usados">☑ Visibles</button>
+      <button class="ib sm" data-act="selClear" ${S.sel.size ? '' : 'disabled'} title="Limpiar selección">✕ Limpiar</button>
+      <button class="ib sm" data-act="usedReset" ${used ? '' : 'disabled'} title="Quitar todas las palomitas de este turno">↺ Marcas</button>
+      <button class="ib sm" data-act="planCsv" ${used ? '' : 'disabled'} title="Exportar el plan de este turno: a qué área fue cada AA y a qué hora">📋 CSV del plan</button>
+      <button class="ib pri" data-act="selCopy" ${S.sel.size ? '' : 'disabled'} title="Enter en el campo Área también copia">${esc(copyLabel())}</button>`;
+    if (keep) { const i = $('#areaI'); i.focus(); try { i.setSelectionRange(keep[0], keep[1]); } catch (e) { /* ok */ } }
+  }
+
+  function exportPlanCSV() {
+    refreshUsed();
+    const ids = Object.keys(D.used || {});
+    if (!ids.length) { toast('Todavía no hay AA asignados en este turno'); return; }
+    const end = at(S.date, SHIFTS[S.type].end);
+    const byId = new Map(compute().map(x => [x.e.id, x]));
+    const rows = ids.map(id => {
+      const x = byId.get(id) || evalEmp(D.byId.get(id) || { id, login: '', name: '', mgr: '', shift: '', dept: '' }, D.attMap.get(id), end, true);
+      return { x, u: usedInfo(id) };
+    }).sort((a, b) => ((a.u.a ? 0 : 1) - (b.u.a ? 0 : 1)) || a.u.a.localeCompare(b.u.a) || (a.u.t - b.u.t));
+    const lines = [['Fecha inicio turno', 'Turno', 'Area Zone RA', 'Hora asignacion', 'Login', 'Nombre', 'Employee ID', 'Manager', 'Shift Pattern', 'Departamento', 'Estado actual', 'Check-in'].join(',')];
+    for (const { x, u } of rows) lines.push([ymd(S.date), SHIFTS[S.type].label, u.a || '(Sin área)', u.t ? hm(new Date(u.t)) : '', x.e.login, x.e.name, x.e.id, x.e.mgr,
+      x.e.shift, deptLabel(x.e), ST[x.st].label, x.noIn ? 'FALTA IN' : x.firstIn ? hm(x.firstIn) : ''].map(csvq).join(','));
+    download(lines, 'Plan_ZoneRA');
+    const areas = new Set(rows.map(r => r.u.a || '(Sin área)'));
+    toast(`Plan exportado: ${rows.length} AA en ${areas.size} área${areas.size === 1 ? '' : 's'}`);
   }
 
   function mgrStats(all) {
@@ -478,7 +573,7 @@
     const rows = currentList();
     if (!rows.length) { toast('No hay filas para exportar'); return; }
     const H = ['Fecha inicio turno', 'Turno', 'Shift Pattern', 'Employee ID', 'Login', 'Nombre', 'Manager', 'Tipo empleo', 'Puesto',
-      'Estado', 'Check-in', 'Ultima checada', 'Tipo ultima', 'Min vs inicio', 'Tarde', 'Num checadas', 'Checadas', 'Origen', 'Fecha ingreso', 'Dias antiguedad', 'Nuevo', 'Departamento', 'Dept ID'];
+      'Estado', 'Check-in', 'Ultima checada', 'Tipo ultima', 'Min vs inicio', 'Tarde', 'Num checadas', 'Checadas', 'Origen', 'Fecha ingreso', 'Dias antiguedad', 'Nuevo', 'Departamento', 'Dept ID', 'Usado Zone RA', 'Area Zone RA'];
     const q = csvq;
     const lines = [H.join(',')];
     for (const x of rows) {
@@ -487,7 +582,7 @@
         ST[x.st].label, x.noIn ? 'FALTA IN' : x.firstIn ? dt(x.firstIn) : '', x.last ? dt(x.last.t) : '', x.last ? x.last.type : '',
         x.late == null ? '' : x.late, x.isLate ? 'Si' : (x.noIn ? 'Falta In' : 'No'), x.ps.length,
         x.ps.map(p => `${p.type} ${hm(p.t)}`).join(' | '), x.other ? 'Otro turno' : 'Roster',
-        x.e.start || '', x.tenure == null ? '' : x.tenure, x.isNew ? 'Si' : 'No', deptLabel(x.e), x.e.dept || '',
+        x.e.start || '', x.tenure == null ? '' : x.tenure, x.isNew ? 'Si' : 'No', deptLabel(x.e), x.e.dept || '', isUsed(x.e.id) ? 'Si' : 'No', (usedInfo(x.e.id) || {}).a || '',
       ].map(q).join(','));
     }
     download(lines, S.q ? 'Busqueda' : 'Roster_' + deptShort());
@@ -601,7 +696,33 @@
   .ib.pri:hover{background:#ffad33}
   .ib.on{border-color:#ff9900;color:#ffb84d}
   .ib.sm{height:24px;padding:0 8px;font-size:11px}
-  .ctr{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid #1f2a44}
+  .ctr{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 14px;border-bottom:1px solid #1f2a44}
+  .more{display:flex;flex-wrap:wrap;gap:14px;align-items:center;padding:7px 14px;border-bottom:1px solid #1f2a44;background:#0d1526;font-size:12px;color:#cbd5e1}
+  .more.hide{display:none}
+  .more label{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+  .more input[type=number]{width:52px;height:26px}
+  .more select{height:28px}
+  #moreB .dot{display:none;width:7px;height:7px;border-radius:50%;background:#ff9900}
+  #moreB .dot.on{display:inline-block}
+  .fbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:5px 14px;border-bottom:1px solid #1f2a44;font-size:11.5px;color:#94a3b8;min-height:32px}
+  .fbar .flab{font-weight:700}
+  .fpill{display:inline-flex;align-items:center;gap:4px;background:#231a0b;border:1px solid #5a4520;color:#ffcf87;border-radius:999px;padding:2px 4px 2px 9px;font-weight:700}
+  .fpill.g{background:#0b1a3a;border-color:#1e3a8a;color:#93c5fd}
+  .fpill button{background:none;border:0;color:inherit;cursor:pointer;font-size:11px;padding:0 4px;border-radius:50%;opacity:.8}
+  .fpill button:hover{opacity:1;background:rgba(255,255,255,.12)}
+  .fbar .fcnt b{color:#e2e8f0}
+  .gsec{margin-bottom:12px}
+  .ghdr{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:6px 10px;margin-bottom:8px;background:#0d1526;border:1px solid #1f2a44;border-radius:9px;position:sticky;top:-12px;z-index:3}
+  .ghdr.in{margin:0;border:0;background:transparent;position:static;padding:2px 0}
+  .tb tr.grow td{background:#0d1526;padding:5px 8px;border-bottom:1px solid #2b3a55}
+  .gtog{cursor:pointer;user-select:none;color:#f8fafc;font-size:13px}
+  .gtog:hover{color:#ff9900}
+  .gmeta{color:#94a3b8;font-size:11.5px}
+  .gbar{display:inline-block;width:90px;height:5px;background:#1f2a44;border-radius:3px;overflow:hidden}
+  .gbar i{display:block;height:100%;background:linear-gradient(90deg,#16a34a,#4ade80)}
+  .usedb.area{width:auto;border-radius:8px;padding:0 6px;font-size:10.5px;height:17px}
+  .areaL{display:inline-flex;align-items:center;gap:5px;font-weight:700}
+  .areaL input{width:130px;height:26px;border-color:#ff9900}
   .seg{display:inline-flex;background:#111a2e;border:1px solid #2b3a55;border-radius:9px;padding:2px}
   .seg button{background:none;border:0;color:#94a3b8;padding:5px 12px;border-radius:7px;cursor:pointer;font-weight:700;font-size:12px}
   .seg button.on{background:#ff9900;color:#111}
@@ -609,21 +730,23 @@
   input:focus,select:focus{border-color:#ff9900}
   input[type=date]{color-scheme:dark}
   input[type=checkbox]{height:auto;accent-color:#ff9900;vertical-align:middle}
-  .chips{display:flex;flex-wrap:wrap;gap:6px;padding:9px 14px;border-bottom:1px solid #1f2a44;align-items:stretch}
-  .chip{min-width:96px;background:#111a2e;border:1px solid #2b3a55;border-radius:10px;padding:6px 9px;cursor:pointer;color:#64748b;user-select:none;transition:all .12s}
+  .chips{display:flex;flex-wrap:wrap;gap:5px;padding:6px 14px;border-bottom:1px solid #1f2a44;align-items:stretch}
+  .chip{min-width:80px;background:#111a2e;border:1px solid #2b3a55;border-radius:8px;padding:3px 8px 4px;cursor:pointer;color:#64748b;user-select:none;transition:all .12s}
   .chip:hover{border-color:#475569}
   .chip.on{border-color:#ff9900;color:#e2e8f0;background:#1a2440}
-  .chip .c{font-weight:900;font-size:13px}
+  .chip .c{font-weight:900;font-size:12px}
   .chip .n{float:right;font-size:11px;margin-left:8px;font-variant-numeric:tabular-nums}
-  .chipAct{display:flex;flex-direction:column;gap:3px;justify-content:center;margin-left:4px}
+  .chipAct{display:flex;gap:4px;align-items:center;margin-left:4px}
+  .chip .bar{margin-top:3px;height:3px}
   .bar{height:4px;background:#1f2a44;border-radius:3px;margin-top:6px;overflow:hidden}
   .bar i{display:block;height:100%;background:linear-gradient(90deg,#16a34a,#4ade80);border-radius:3px}
-  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:8px;padding:10px 14px;border-bottom:1px solid #1f2a44}
-  .kpi{background:#111a2e;border:1px solid #1f2a44;border-radius:10px;padding:8px 10px;cursor:pointer;transition:all .12s}
+  .kpis{display:flex;flex-wrap:wrap;gap:5px;padding:6px 14px;border-bottom:1px solid #1f2a44}
+  .kpi{flex:0 0 auto;display:flex;align-items:baseline;gap:6px;background:#111a2e;border:1px solid #1f2a44;border-radius:999px;padding:4px 11px;cursor:pointer;transition:all .12s}
   .kpi:hover{border-color:#334155}
   .kpi.on{border-color:#ff9900;box-shadow:inset 0 0 0 1px #ff9900}
-  .kpi .v{font-size:21px;font-weight:900;font-variant-numeric:tabular-nums;line-height:1.1}
-  .kpi .l{font-size:11px;color:#94a3b8;margin-top:2px}
+  .kpi .v{font-size:15px;font-weight:900;font-variant-numeric:tabular-nums;line-height:1.1}
+  .kpi .l{font-size:11px;color:#94a3b8;white-space:nowrap}
+  .kpi .bar{width:46px;margin:0;align-self:center}
   .t-green{color:#4ade80}.t-red{color:#f87171}.t-amber{color:#fbbf24}.t-gray{color:#cbd5e1}.t-violet{color:#c4b5fd}
   .body{flex:1;overflow:auto;padding:12px 14px}
   .body::-webkit-scrollbar{width:10px;height:10px}
@@ -680,6 +803,25 @@
   .toast{position:absolute;bottom:54px;left:50%;transform:translateX(-50%);background:#ff9900;color:#111;padding:7px 14px;border-radius:9px;font-weight:800;opacity:0;transition:opacity .2s;pointer-events:none;z-index:6}
   .toast.on{opacity:1}
   .t-cyan{color:#67e8f9}
+  .card{position:relative}
+  .card.pick,tr.pick{cursor:pointer}
+  .card.sel{border-color:#ff9900;background:#1a2440;box-shadow:inset 0 0 0 1px #ff9900}
+  .card.used{opacity:.5}
+  .card.used:hover{opacity:.85}
+  .cbx{position:absolute;top:5px;left:5px;width:19px;height:19px;border-radius:5px;border:1.5px solid #94a3b8;background:rgba(11,18,32,.85);display:grid;place-items:center;font-size:12px;font-weight:900;color:transparent;z-index:2}
+  .card.sel .cbx,tr.sel .cbx{background:#ff9900;border-color:#ff9900;color:#111}
+  .card.used .cbx,tr.used .cbx{background:#16a34a;border-color:#16a34a;color:#fff}
+  tr .cbx{position:static}
+  .usedb{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;background:#16a34a;color:#fff;font-size:10px;font-weight:900;margin-left:5px;cursor:pointer;vertical-align:middle}
+  .usedb:hover{background:#ef4444}
+  .tb tr.sel td{background:#1a2440}
+  .tb tr.used td{opacity:.5}
+  .selbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 14px;border-top:1px solid #ff9900;background:#14203a;font-size:12px;color:#e2e8f0}
+  .selbar.hide{display:none}
+  .selbar .cnt b{color:#ff9900;font-size:14px}
+  .selbar .muted{color:#94a3b8}
+  .selbar select{height:24px}
+  .ib[disabled]{opacity:.45;cursor:not-allowed}
   .upd{position:fixed;right:22px;bottom:22px;z-index:2147483001;width:320px;background:#0b1220;color:#e2e8f0;border:1px solid #ff9900;border-radius:12px;box-shadow:0 14px 40px rgba(0,0,0,.5);padding:10px 12px;font-size:12px;animation:upIn .22s ease-out}
   .upd.hide{display:none}
   .upd.done{border-color:#22c55e}
@@ -743,6 +885,7 @@
           <div><div class="ttl">Roster por turno · ${esc(WH)}</div><div class="sub2" id="subT">—</div></div>
           <div class="sp"></div>
           <button class="ib" data-act="refresh" title="Actualizar checadas ahora">⟳ Actualizar</button>
+          <button class="ib" data-act="selMode" id="selB" title="Seleccionar varios AA para copiar sus logins (Zone RA)">☑ Seleccionar</button>
           <button class="ib" data-act="logins" title="Copiar logins de la lista filtrada (Shift+clic = separados por coma)">⧉ Logins</button>
           <button class="ib pri" data-act="csv" title="Exportar a CSV lo que está filtrado (en vista Managers exporta el resumen)">⇩ CSV</button>
           <button class="ib" data-act="min" title="Minimizar (Alt+R)">—</button>
@@ -753,8 +896,8 @@
           <input type="date" id="dateI" title="Fecha de INICIO del turno">
           <div class="seg" id="segD" title="Filtrar por departamento (Dept ID)"></div>
           <button class="ib" data-act="auto" id="autoB" title="Volver al turno actual automáticamente">⏱ Auto</button>
-          <input type="search" id="qI" placeholder="Nombre, login, ID o badge · Enter para buscar" style="flex:1;min-width:190px" autocomplete="off" spellcheck="false">
-          <button class="ib pri" data-act="search" title="Buscar (Enter) · Esc para limpiar">🔍 Buscar</button>
+          <input type="search" id="qI" placeholder="Nombre, login, ID o badge · Enter" style="flex:1;min-width:150px" autocomplete="off" spellcheck="false">
+          <button class="ib pri" data-act="search" title="Buscar (Enter) · Esc para limpiar">🔍</button>
           <div class="msel" id="mgrBox">
             <button class="ib" data-act="mgrToggle" id="mgrBtn" title="Filtrar por uno o varios managers">👤 Managers ▾</button>
             <div class="mpop hide" id="mgrPop">
@@ -763,7 +906,11 @@
               <div class="mlist" id="mgrList"></div>
             </div>
           </div>
-          <select id="sortS">
+          <div class="seg" id="segV"><button data-view="grid" title="Tarjetas con foto">▦</button><button data-view="table" title="Tabla compacta">☰</button><button data-view="mgr" title="Resumen de asistencia por manager">▤ Mgr</button></div>
+          <button class="ib" data-act="more" id="moreB" title="Orden, agrupar y opciones">⚙ Más <span class="dot" id="moreDot"></span></button>
+        </div>
+        <div class="more hide" id="more">
+          <label>Orden <select id="sortS">
             <option value="name">Orden: Nombre</option>
             <option value="mgr">Orden: Manager</option>
             <option value="checkin">Orden: Check-in</option>
@@ -771,18 +918,20 @@
             <option value="shift">Orden: Turno</option>
             <option value="tenAsc">Orden: Antigüedad ↑ (menos días)</option>
             <option value="tenDesc">Orden: Antigüedad ↓ (más días)</option>
-          </select>
-          <div class="seg" id="segV"><button data-view="grid" title="Tarjetas con foto">▦ Tarjetas</button><button data-view="table" title="Tabla compacta">☰ Tabla</button><button data-view="mgr" title="Resumen de asistencia por manager">▤ Managers</button></div>
-        </div>
-        <div class="chips" id="chips"></div>
-        <div class="kpis" id="kpis"></div>
-        <div class="body" id="body"></div>
-        <div class="ftr">
-          <span id="rosterInfo">Roster: —</span>
-          <button class="ib sm" data-act="reroster" title="Volver a descargar el Employee Roster">↻ Recargar roster</button>
+          </select></label>
+          <label>Agrupar <select id="grpS">${Object.entries(GROUP_BY).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
           <label title="Muestra AA de otros turnos (VET, cambios, otras letras) que checaron en esta ventana"><input type="checkbox" id="othersC"> Incluir otros turnos que checaron</label>
           <label><input type="checkbox" id="autoC"> Auto-actualizar cada ${AUTO_REFRESH_MIN} min</label>
           <label>Tolerancia <input type="number" id="tolI" min="0" max="120"> min</label>
+        </div>
+        <div class="chips" id="chips"></div>
+        <div class="kpis" id="kpis"></div>
+        <div class="fbar" id="fbar"></div>
+        <div class="body" id="body"></div>
+        <div class="selbar hide" id="selbar"></div>
+        <div class="ftr">
+          <span id="rosterInfo">Roster: —</span>
+          <button class="ib sm" data-act="reroster" title="Volver a descargar el Employee Roster">↻ Recargar roster</button>
           <span class="sp"></span>
           <span id="winInfo"></span>
           <button class="ib sm" data-act="updCheck" title="Revisar si hay una versión nueva en GitHub">⬆ Buscar actualización</button>
@@ -805,6 +954,19 @@
     qI.addEventListener('keyup', ev => ev.stopPropagation());
     qI.addEventListener('keypress', ev => ev.stopPropagation());
     qI.addEventListener('input', () => { if (!qI.value.trim() && S.q) clearSearch(); });
+    root.addEventListener('change', ev => { if (ev.target && ev.target.id === 'sepS') { S.sep = ev.target.value; save(); } });
+    $('#grpS').addEventListener('change', ev => { S.group = ev.target.value; save(); render(); });
+    // Campo Área (barra de selección): se re-dibuja, por eso se escucha en el shadow root
+    root.addEventListener('input', ev => {
+      if (!ev.target || ev.target.id !== 'areaI') return;
+      S.area = ev.target.value.trim(); save();
+      const b = root.querySelector('[data-act=selCopy]'); if (b) b.textContent = copyLabel();
+    });
+    ['keydown', 'keyup', 'keypress'].forEach(t => root.addEventListener(t, ev => {
+      if (!ev.target || ev.target.id !== 'areaI') return;
+      ev.stopPropagation();                                     // que FCLM no capture las teclas
+      if (t === 'keydown' && ev.key === 'Enter') { ev.preventDefault(); copySelected(); }
+    }));
     // Multi-manager
     const mQ = $('#mgrQ');
     mQ.addEventListener('input', renderMgrList);
@@ -876,12 +1038,42 @@
   }
 
   function onClick(ev) {
-    const t = ev.target.closest('[data-act],[data-type],[data-view],[data-letter],[data-kpi],[data-copy],[data-preset],[data-mgr],[data-dept]');
+    const t = ev.target.closest('[data-act],[data-type],[data-view],[data-letter],[data-kpi],[data-copy],[data-preset],[data-mgr],[data-dept],[data-unuse],[data-pick],[data-gtog],[data-gsel],[data-gcopy],[data-fclr]');
     if (!t) return;
     const d = t.dataset;
     if (d.copy !== undefined) {
       ev.preventDefault();
-      if (d.copy) copyText(d.copy, 'Login copiado: ' + d.copy);
+      if (d.copy) {
+        const ar = S.selMode ? S.area : '';
+        copyText(d.copy, `Login copiado y marcado ✓${ar ? ' → ' + ar : ''}: ${d.copy}`);
+        if (d.id) { setUsed([d.id], true, ar); S.sel.delete(d.id); render(); }
+      }
+      return;
+    }
+    if (d.unuse) { setUsed([d.unuse], false); toast('Marca quitada'); render(); return; }
+    if (d.fclr) { clearFilter(d.fclr); save(); render(); return; }
+    if (d.gtog !== undefined) { const g = gid(d.gtog); if (S.collapsed.has(g)) S.collapsed.delete(g); else S.collapsed.add(g); render(); return; }
+    if (d.gsel !== undefined || d.gcopy !== undefined) {
+      const k = d.gsel !== undefined ? d.gsel : d.gcopy;
+      const items = (D.lastList || []).filter(x => groupKey(x) === k);
+      if (d.gcopy !== undefined) {
+        const ls = [...new Set(items.map(x => x.e.login).filter(Boolean))];
+        if (ls.length) copyText(ls.join(SEPS[S.sep].j), `${ls.length} logins de “${groupLabel(k)}” copiados`); else toast('Sin logins en este grupo');
+        return;
+      }
+      const av = items.filter(x => x.e.login && !isUsed(x.e.id));
+      av.forEach(x => S.sel.add(x.e.id));
+      root.querySelectorAll('[data-pick]').forEach(el => el.classList.toggle('sel', S.sel.has(el.dataset.pick)));
+      renderSelBar(D.lastList || []);
+      toast(av.length ? `${av.length} seleccionados de “${groupLabel(k)}”` : 'No hay disponibles en este grupo');
+      return;
+    }
+    if (d.pick) {
+      if (ev.target.closest('a')) return;                   // el nombre sigue abriendo Time Details
+      if (isUsed(d.pick)) { toast('Ya usado en este turno · clic en ✓ para quitar la marca'); return; }
+      if (S.sel.has(d.pick)) S.sel.delete(d.pick); else S.sel.add(d.pick);
+      t.classList.toggle('sel', S.sel.has(d.pick));          // solo actualiza esa tarjeta/fila (rápido)
+      renderSelBar(D.lastList || []);
       return;
     }
     if (S.q && (d.kpi || d.letter || d.dept || d.type || d.preset || d.view === 'mgr')) clearSearch(true);
@@ -919,6 +1111,21 @@
       case 'min': toggleMin(true); break;
       case 'refresh': loadAtt(true); break;
       case 'csv': exportCSV(); break;
+      case 'planCsv': exportPlanCSV(); break;
+      case 'more': S.more = !S.more; save(); syncCtl(); break;
+      case 'freset': ['letters', 'dept', 'mgrs', 'status', 'q', 'hideUsed', 'others'].forEach(clearFilter); save(); render(); toast('Filtros restablecidos'); break;
+      case 'gcol': (D.groupKeys || []).forEach(k => S.collapsed.add(gid(k))); render(); break;
+      case 'gexp': (D.groupKeys || []).forEach(k => S.collapsed.delete(gid(k))); render(); break;
+      case 'selMode': S.selMode = !S.selMode; if (!S.selMode) S.sel.clear(); render(); toast(S.selMode ? 'Modo Seleccionar: clic en las tarjetas' : 'Modo Seleccionar apagado'); break;
+      case 'selCopy': copySelected(); break;
+      case 'selClear': S.sel.clear(); root.querySelectorAll('[data-pick].sel').forEach(el => el.classList.remove('sel')); renderSelBar(D.lastList || []); break;
+      case 'pickVis': pickVisible(); root.querySelectorAll('[data-pick]').forEach(el => el.classList.toggle('sel', S.sel.has(el.dataset.pick))); renderSelBar(D.lastList || []); break;
+      case 'hideUsed': S.hideUsed = !S.hideUsed; save(); render(); break;
+      case 'usedReset': {
+        const n = Object.keys(D.used || {}).length;
+        if (n && window.confirm(`¿Quitar las ${n} palomitas de este turno?`)) { setUsed(Object.keys(D.used), false); render(); toast('Marcas reiniciadas'); }
+        break;
+      }
       case 'tenAsc': case 'tenDesc': S.sort = d.act; S.prevSort = S.prevSort || null; save(); render(); $('#body').scrollTop = 0; break;
       case 'tenFlip': S.sort = S.sort === 'tenAsc' ? 'tenDesc' : 'tenAsc'; save(); render(); $('#body').scrollTop = 0; break;
       case 'updNow': window.open(UPDATE_URL, '_blank'); hideBanner(); toast('Confirma “Actualizar” en Tampermonkey y recarga FCLM'); break;
@@ -999,6 +1206,10 @@
     $('#dateI').value = iso(S.date);
     $('#autoB').classList.toggle('on', !S.manual);
     $('#sortS').value = S.sort;
+    $('#grpS').value = S.group;
+    $('#more').classList.toggle('hide', !S.more);
+    $('#moreB').classList.toggle('on', S.more);
+    $('#moreDot').classList.toggle('on', S.group !== 'none' || S.sort !== 'name' || S.others || S.tol !== 5 || !S.auto);
     $('#othersC').checked = S.others;
     $('#autoC').checked = S.auto;
     $('#tolI').value = S.tol;
@@ -1030,7 +1241,7 @@
     const cnt = f => base.filter(f).length;
     const c = {
       all: base.length, checked: cnt(x => x.firstIn), none: cnt(x => x.st === 'none'), in: cnt(x => x.st === 'in'),
-      out: cnt(x => x.st === 'out'), left: cnt(x => x.st === 'left'), late: cnt(x => x.isLate), noin: cnt(x => x.noIn), nw: cnt(x => x.isNew), other: cnt(x => x.other),
+      out: cnt(x => x.st === 'out'), left: cnt(x => x.st === 'left'), late: cnt(x => x.isLate), noin: cnt(x => x.noIn), nw: cnt(x => x.isNew), used: cnt(x => isUsed(x.e.id)), other: cnt(x => x.other),
     };
     const pct = ros.length ? Math.round(ros.filter(x => x.firstIn).length * 100 / ros.length) : 0;
     const K = [
@@ -1039,6 +1250,7 @@
       ['late', `Tarde (>${S.tol} min)`, 'red', c.late], ['noin', 'Falta In', 'amber', c.noin], ['new', `Nuevos (<${NEW_DAYS}d)`, 'cyan', c.nw],
     ];
     if (S.others) K.push(['other', 'Otros turnos', 'violet', c.other]);
+    if (S.selMode || c.used) K.push(['used', '✓ Ya usados', 'green', c.used]);
     $('#kpis').innerHTML = K.map(([k, l, cls, v]) =>
       `<div class="kpi ${S.status === k ? 'on' : ''}" data-kpi="${k}" title="Filtrar: ${esc(l)}"><div class="v ${cls ? 't-' + cls : ''}">${v}</div><div class="l">${esc(l)}</div></div>`).join('') +
       `<div class="kpi" data-kpi="all" title="% del roster seleccionado con check-in"><div class="v t-amber">${pct}%</div><div class="l">Asistencia roster</div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
@@ -1072,14 +1284,103 @@
     return `<span class="pill gray">+${x.late}m</span>`;
   }
 
+  const usedBadge = e => {
+    const u = usedInfo(e.id); if (!u) return '';
+    return `<span class="usedb${u.a ? ' area' : ''}" data-unuse="${esc(e.id)}" title="${u.a ? 'Asignado a ' + esc(u.a) : 'Ya usado'}${u.t ? ' · ' + hm(new Date(u.t)) : ''} · clic para quitar la marca">✓${u.a ? ' ' + esc(u.a) : ''}</span>`;
+  };
+
+  /* ---------- Agrupar ---------- */
+  const gid = k => S.group + ':' + k;
+  const isCollapsed = k => S.collapsed.has(gid(k));
+  function groupKey(x) {
+    switch (S.group) {
+      case 'mgr': return x.e.mgr || '';
+      case 'status': return x.st;
+      case 'shift': return x.e.shift || '';
+      case 'dept': return deptLabel(x.e) || 'Otro';
+      case 'area': { const u = usedInfo(x.e.id); return u ? (u.a || '(Sin área)') : ''; }
+    }
+    return '';
+  }
+  function groupLabel(k) {
+    if (S.group === 'status') return ST[k] ? ST[k].label : k;
+    if (S.group === 'mgr') return k ? fmtName(k) : '(Sin manager)';
+    if (S.group === 'area') return k || 'Disponibles (sin asignar)';
+    return k || '(Sin dato)';
+  }
+  function groupSections(list) {
+    const m = new Map();
+    for (const x of list) { const k = groupKey(x); if (!m.has(k)) m.set(k, []); m.get(k).push(x); }
+    const keys = [...m.keys()];
+    if (S.group === 'status') keys.sort((a, b) => ST_ORDER[a] - ST_ORDER[b]);
+    else keys.sort((a, b) => ((a === '' ? 1 : 0) - (b === '' ? 1 : 0)) || a.localeCompare(b));
+    return keys.map(k => ({ k, label: groupLabel(k), items: m.get(k) }));
+  }
+  function groupHdrInner(sec) {
+    const n = sec.items.length, ck = sec.items.filter(x => x.firstIn).length, pct = n ? Math.round(ck * 100 / n) : 0;
+    const used = sec.items.filter(x => isUsed(x.e.id)).length;
+    return `<span class="gtog" data-gtog="${esc(sec.k)}" title="Colapsar / expandir">${isCollapsed(sec.k) ? '▸' : '▾'} <b>${esc(sec.label)}</b></span>
+      <span class="gmeta">${n} AA · ${ck} con check-in · ${pct}%${used ? ` · ✓ ${used}` : ''}</span>
+      <span class="gbar"><i style="width:${pct}%"></i></span>
+      <span class="sp"></span>
+      ${S.selMode ? `<button class="ib sm" data-gsel="${esc(sec.k)}" title="Seleccionar los disponibles de este grupo">☑ Grupo</button>` : ''}
+      <button class="ib sm" data-gcopy="${esc(sec.k)}" title="Copiar los logins de este grupo (sin marcar)">⧉ Logins</button>`;
+  }
+  function listHTML(list) {
+    if (S.group === 'none') { D.groupKeys = []; return S.view === 'table' ? tableHTML(list) : `<div class="grid">${list.map(cardHTML).join('')}</div>`; }
+    const secs = groupSections(list);
+    D.groupKeys = secs.map(x => x.k);
+    if (S.view === 'table') {
+      const cols = S.selMode ? 11 : 10;
+      return `<table class="tb">${tableHead()}<tbody>${secs.map(sec =>
+        `<tr class="grow"><td colspan="${cols}"><div class="ghdr in">${groupHdrInner(sec)}</div></td></tr>` + (isCollapsed(sec.k) ? '' : sec.items.map(tableRow).join(''))).join('')}</tbody></table>`;
+    }
+    return secs.map(sec => `<div class="gsec"><div class="ghdr">${groupHdrInner(sec)}</div>${isCollapsed(sec.k) ? '' : `<div class="grid">${sec.items.map(cardHTML).join('')}</div>`}</div>`).join('');
+  }
+
+  /* ---------- Barra de filtros activos ---------- */
+  const ST_LABEL = { checked: 'Con check-in', none: 'Sin check-in', in: 'En piso', out: 'Fuera / break', left: 'Salieron', late: 'Tarde', noin: 'Falta In', new: 'Nuevos', other: 'Otros turnos', used: '✓ Ya usados' };
+  const sameLetters = () => S.letters.slice().sort().join() === DEFAULT_LETTERS.slice().sort().join();
+  function activeFilters() {
+    const P = [];
+    if (!sameLetters()) P.push(['letters', `Turnos: ${S.letters.length ? S.letters.map(l => S.type + l).join(' ') : 'ninguno'}`]);
+    if (S.dept !== 'ops') P.push(['dept', `Depto: ${deptName()}`]);
+    if (S.mgrs.length) P.push(['mgrs', S.mgrs.length === 1 ? `Manager: ${fmtName(S.mgrs[0])}` : `${S.mgrs.length} managers`]);
+    if (S.status !== 'all') P.push(['status', `Estado: ${ST_LABEL[S.status] || S.status}`]);
+    if (S.q) P.push(['q', `Búsqueda: “${S.q}”`]);
+    if (S.hideUsed) P.push(['hideUsed', 'Ocultando ✓ usados']);
+    if (S.others) P.push(['others', '+ Otros turnos que checaron']);
+    return P;
+  }
+  function renderFbar(shown, total) {
+    const P = activeFilters();
+    const pills = P.map(([k, l]) => `<span class="fpill"><span>${esc(l)}</span><button data-fclr="${k}" title="Quitar este filtro">✕</button></span>`).join('');
+    const grp = S.group !== 'none'
+      ? `<span class="fpill g"><span>Agrupado: ${esc(GROUP_BY[S.group])}</span><button data-fclr="group" title="Quitar agrupación">✕</button></span><button class="ib sm" data-act="gexp" title="Expandir todos los grupos">⊞</button><button class="ib sm" data-act="gcol" title="Colapsar todos los grupos">⊟</button>`
+      : '';
+    $('#fbar').innerHTML = `<span class="flab">${P.length ? 'Filtros:' : 'Sin filtros extra'}</span>${pills}${grp}<span class="sp"></span><span class="fcnt">Mostrando <b>${shown}</b> de ${total}</span>${P.length ? '<button class="ib sm" data-act="freset" title="Quitar todos los filtros">↺ Restablecer</button>' : ''}`;
+  }
+  function clearFilter(k) {
+    if (k === 'letters') S.letters = DEFAULT_LETTERS.slice();
+    else if (k === 'dept') S.dept = 'ops';
+    else if (k === 'mgrs') S.mgrs = [];
+    else if (k === 'status') { if (S.status === 'new' && S.prevSort) { S.sort = S.prevSort; S.prevSort = null; } S.status = 'all'; }
+    else if (k === 'q') clearSearch(true);
+    else if (k === 'hideUsed') S.hideUsed = false;
+    else if (k === 'others') S.others = false;
+    else if (k === 'group') S.group = 'none';
+  }
+
   function cardHTML(x) {
     const e = x.e;
     const outLine = (x.last && x.last.type === 'Out') ? `<div class="tm2">Out ${hm(x.last.t)}</div>` : '';
-    return `<div class="card st-${x.st}">
+    const u = isUsed(e.id), sl = S.sel.has(e.id);
+    return `<div class="card st-${x.st}${S.selMode ? ' pick' : ''}${sl ? ' sel' : ''}${u ? ' used' : ''}" ${S.selMode ? `data-pick="${esc(e.id)}"` : ''}>
+      ${S.selMode || u ? `<div class="cbx">✓</div>` : ''}
       <div class="ph"><span class="ini">${esc(initials(e.name))}</span><img loading="lazy" src="${PHOTO(e.id)}" alt=""></div>
       <div class="inf">
         <a class="nm" href="${tdLink(e.id)}" target="_blank" title="Abrir Time Details">${esc(fmtName(e.name))}</a>
-        <div class="sub"><span class="copy" data-copy="${esc(e.login)}" title="Clic para copiar login">${esc(e.login || '—')}</span> · ${esc(e.id)}</div>
+        <div class="sub"><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="Clic: copiar login y marcar ✓">${esc(e.login || '—')}</span>${usedBadge(e)} · ${esc(e.id)}</div>
         <div class="sub" title="Manager">👤 ${esc(fmtName(e.mgr) || '—')}</div>
         <div class="tags"><span class="tag code">${esc(e.shift || '—')}</span>${deptTag(e)}${newTag(x)}${e.type ? `<span class="tag">${esc(e.type)}</span>` : ''}${x.other ? '<span class="tag violet">Otro turno</span>' : ''}</div>
       </div>
@@ -1091,30 +1392,36 @@
     </div>`;
   }
 
+  const tableHead = () => `<thead><tr>${S.selMode ? '<th></th>' : ''}<th></th><th>Nombre</th><th>Login</th><th>Employee ID</th><th>Manager</th><th>Turno</th><th>Check-in</th><th>Última</th><th>Estado</th><th>vs inicio</th></tr></thead>`;
+
+  function tableRow(x) {
+    const e = x.e, u = isUsed(e.id), sl = S.sel.has(e.id);
+    return `<tr class="${S.selMode ? 'pick' : ''}${sl ? ' sel' : ''}${u ? ' used' : ''}" ${S.selMode ? `data-pick="${esc(e.id)}"` : ''}>
+      ${S.selMode ? '<td><div class="cbx">✓</div></td>' : ''}
+      <td><div class="ph sm"><span class="ini">${esc(initials(e.name))}</span><img loading="lazy" src="${PHOTO(e.id)}" alt=""></div></td>
+      <td><a class="nm" target="_blank" href="${tdLink(e.id)}">${esc(fmtName(e.name))}</a></td>
+      <td><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="Clic: copiar login y marcar ✓">${esc(e.login || '—')}</span>${usedBadge(e)}</td>
+      <td>${esc(e.id)}</td>
+      <td>${esc(fmtName(e.mgr))}</td>
+      <td><span class="tag code">${esc(e.shift)}</span> ${deptTag(e)} ${newTag(x)}${x.other ? ' <span class="tag violet">Otro</span>' : ''}</td>
+      <td class="mono">${x.noIn ? 'Falta In' : x.firstIn ? hm(x.firstIn) : '—'}</td>
+      <td class="mono">${x.last ? `${x.last.type} ${hm(x.last.t)}` : '—'}</td>
+      <td><span class="pill ${ST[x.st].cls}">${ST[x.st].label}</span></td>
+      <td>${lateHTML(x)}</td></tr>`;
+  }
+
   function tableHTML(list) {
-    return `<table class="tb"><thead><tr><th></th><th>Nombre</th><th>Login</th><th>Employee ID</th><th>Manager</th><th>Turno</th><th>Check-in</th><th>Última</th><th>Estado</th><th>vs inicio</th></tr></thead><tbody>${
-      list.map(x => {
-        const e = x.e;
-        return `<tr>
-          <td><div class="ph sm"><span class="ini">${esc(initials(e.name))}</span><img loading="lazy" src="${PHOTO(e.id)}" alt=""></div></td>
-          <td><a class="nm" target="_blank" href="${tdLink(e.id)}">${esc(fmtName(e.name))}</a></td>
-          <td><span class="copy" data-copy="${esc(e.login)}">${esc(e.login || '—')}</span></td>
-          <td>${esc(e.id)}</td>
-          <td>${esc(fmtName(e.mgr))}</td>
-          <td><span class="tag code">${esc(e.shift)}</span> ${deptTag(e)} ${newTag(x)}${x.other ? ' <span class="tag violet">Otro</span>' : ''}</td>
-          <td class="mono">${x.noIn ? 'Falta In' : x.firstIn ? hm(x.firstIn) : '—'}</td>
-          <td class="mono">${x.last ? `${x.last.type} ${hm(x.last.t)}` : '—'}</td>
-          <td><span class="pill ${ST[x.st].cls}">${ST[x.st].label}</span></td>
-          <td>${lateHTML(x)}</td></tr>`;
-      }).join('')}</tbody></table>`;
+    return `<table class="tb">${tableHead()}<tbody>${list.map(tableRow).join('')}</tbody></table>`;
   }
 
   function render() {
     if (!root) return;
     normDept();
+    refreshUsed();
     if (S.q && S.view === 'mgr') S.view = S.prevView || 'grid';
     syncCtl();
     $('#qI').classList.toggle('act', !!S.q);
+    $('#selB').classList.toggle('on', S.selMode);
     renderDept();
     const all = compute();
 
@@ -1139,13 +1446,13 @@
     if (S.q && D.roster.length) {
       const bar = `<div class="sbar">🔍 <b>${list.length}</b> resultado${list.length === 1 ? '' : 's'} para “${esc(S.q)}” <small>· busca en todo el roster por nombre, login, ID o badge (ignora turno, depto, estado y manager)</small><button class="ib sm" data-act="clearq">✕ Limpiar</button></div>`;
       body.innerHTML = bar + (list.length
-        ? (S.view === 'table' ? tableHTML(list) : `<div class="grid">${list.map(cardHTML).join('')}</div>`)
+        ? listHTML(list)
         : `<div class="empty">Nadie coincide con “${esc(S.q)}”. Prueba con el login completo, el Employee ID o el inicio del nombre/apellido.</div>`);
     }
     else if (!D.roster.length) body.innerHTML = `<div class="empty">Roster no cargado. Usa “↻ Recargar roster”.</div>`;
     else if (!S.letters.length) body.innerHTML = `<div class="empty">Selecciona al menos un turno (chips de arriba).</div>`;
     else if (S.view === 'mgr') body.innerHTML = mgrHTML(all);
-    else if (!list.length) body.innerHTML = `<div class="empty">Sin resultados con los filtros actuales.</div>`;
+    else if (!list.length) body.innerHTML = `<div class="empty">Sin resultados con los filtros actuales.${activeFilters().length ? '<br><br><button class="ib" data-act="freset">↺ Restablecer filtros</button>' : ''}</div>`;
     else {
       let bar = '';
       if (S.status === 'new') {
@@ -1154,9 +1461,12 @@
         bar = `<div class="sbar nbar">🆕 <b>${list.length}</b> AA nuevos (&lt;${NEW_DAYS} días) <small>· de ${lo} a ${hi} días</small>
           <span class="seg tseg"><button data-act="tenAsc" class="${S.sort === 'tenAsc' ? 'on' : ''}" title="Primero los que llevan menos días">↑ Menos días primero</button><button data-act="tenDesc" class="${S.sort === 'tenDesc' ? 'on' : ''}" title="Primero los que llevan más días">↓ Más días primero</button></span></div>`;
       }
-      body.innerHTML = bar + (S.view === 'table' ? tableHTML(list) : `<div class="grid">${list.map(cardHTML).join('')}</div>`);
+      body.innerHTML = bar + listHTML(list);
     }
     body.scrollTop = st;
+    D.lastList = S.view === 'mgr' ? [] : list;
+    renderSelBar(D.lastList);
+    renderFbar(S.view === 'mgr' ? mgrStats(all).length + ' managers' : list.length, S.q ? D.roster.length : all.length);
 
     const s = SHIFTS[S.type];
     $('#subT').textContent = `${s.label} · inicio ${ymd(S.date)}${S.manual ? ' (manual)' : ''} · ${S.q ? 'Búsqueda' : deptName()}${S.mgrs.length && !S.q ? ` · ${S.mgrs.length} manager${S.mgrs.length === 1 ? '' : 's'}` : ''} · mostrando ${list.length} de ${base.length} · checadas ${D.att ? hm(new Date(D.att.ts)) : '—'}`;
