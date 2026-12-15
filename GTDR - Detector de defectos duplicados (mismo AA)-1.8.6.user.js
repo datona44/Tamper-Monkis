@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GTDR - Detector de defectos duplicados (mismo AA)
 // @namespace    tlc1-gtdr-tools
-// @version      1.8.6
+// @version      1.9.0
 // @description  Recopila los defectos del dashboard GTDR, detecta reportes duplicados del mismo AA y exporta CSV/JSON para el dashboard.
 // @match        https://www.amazonlogistics.com/gtdr/*
 // @run-at       document-start
@@ -15,7 +15,9 @@
 // @updateURL    https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/gtdr_detector_duplicados.user.js
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/gtdr_detector_duplicados.user.js
 // @noframes
+// Para la entrega al dashboard de Harmony: agregar aquí una línea @match con la URL del dashboard cuando exista.
 // ==/UserScript==
+// CHANGELOG v1.9.0: Escaneo automático por la API de GTDR (QYY7 y TLC1, 3 vistas, en segundos) · estado de la disputa y días para vencer · entrega de datos al dashboard de Harmony · las fotos se suman, ya no se reemplazan.
 // CHANGELOG v1.8.6: Actualización desde GitHub con banner · empate por causa del comentario · autoasignados por recapturar en "Nuestros" · aviso azul si se disputó el reporte más antiguo.
 // CHANGELOG v1.8.5: Pestaña "Nuestros": autoasignados, reportados a otros sitios y duplicados de nuestros AA.
 // CHANGELOG v1.8.4: Tarjetas con ISAID · defectos inbound separados · sin registros dobles con y sin foto.
@@ -67,7 +69,7 @@
   // 1. CONFIGURACIÓN (ajusta aquí si la página cambia)
   // =====================================================================
   // 1.8.6: actualización en línea (GitHub)
-  const VERSION = '1.8.6';
+  const VERSION = '1.9.0';
   const UPDATE_URL = 'https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/gtdr_detector_duplicados.user.js';
   const UPDATE_CHECK_MIN = 30;                               // revisar GitHub como máximo cada 30 min
 
@@ -75,7 +77,25 @@
     storeKey: 'gtdr_defects_v1',
     ventanaMin: 120,        // R4: minutos entre reportes del mismo AA para considerarlos "ráfaga"
     ventanaDupMin: 30,
-    sitiosPropios: ['QYY7', 'TLC1'], // 1.8.4: un defecto reportado por estos sitios es inbound (salvo que venga de OTRO sitio propio)
+    sitiosPropios: ['QYY7', 'TLC1'],
+    // 1.9.0: escaneo por la API de GTDR (la misma consulta que hace la página con tu sesión; solo lectura)
+    api: {
+      activo: true,
+      url: '/gtdr/graphql',
+      cadaMin: 120,           // escaneo automático al abrir GTDR y cada 2 h mientras siga abierto
+      esperaInicialMs: 5000,  // espera a que cargue GTDR antes del primer escaneo
+      maxPaginas: 50,
+      // [estado en la API, segmento de la URL, nombre de la vista]. El orden importa: el último gana el estado.
+      estados: [['REPORTED', 'reported', 'Reported'], ['ASSIGNED', 'assigned', 'Assigned'], ['OPEN_DISPUTE', 'disputes', 'Disputed']],
+      fotoBase: 'https://photo-storage-bucket-1967922-454812383501-us-east-1.s3.amazonaws.com/',
+      motivos: {
+        INVALID_DEFECT: 'Invalid defect - incorrect defect details or photos specified.',
+        SITE_FOLLOWED_STANDARD_WORK: "Site followed standard work. Defect is not this site's responsibility. (SOP specified in comments)",
+        INCORRECT_ORIGIN_SITE: 'This site is not the origin for this load. Wrong site assigned.',
+      },
+    },
+    // 1.9.0: entrega de datos al dashboard de Harmony (evento "gtdr:import" en la página del dashboard)
+    puente: { intentos: 10, cadaMs: 3000 }, // 1.8.4: un defecto reportado por estos sitios es inbound (salvo que venga de OTRO sitio propio)
     // 1.8.5: cómo se reconoce cada vista de GTDR por la dirección (URL) de la página
     vistasGTDR: [['Reported', /report/i], ['Disputed', /disput/i], ['Assigned', /assign/i]],      // R1: si hay más minutos que esto entre los reportes, el grupo baja a "Probable"
     pausaClickMs: 400,      // pausa mínima tras abrir cada defecto
@@ -127,6 +147,8 @@
   };
 
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  // 1.9.0: en GTDR el script escanea; en cualquier otra página donde corra (el dashboard) solo entrega los datos
+  const ES_GTDR = /(^|\.)amazonlogistics\.com$/i.test(location.hostname) && /^\/gtdr(\/|$)/.test(location.pathname);
   const LABEL_SET = new Set(Object.values(CFG.labels).map(s => norm(s)));
 
   // =====================================================================
@@ -203,12 +225,13 @@
   const guardarAud = () => GM_setValue('gtdr_auditoria', JSON.stringify(AUD));
 
   function claveRegistro(r) {
-    if (r.idDefecto) return 'id:' + r.idDefecto;
     // Sin detalle verificado: la clave solo usa lo que se ve en la tarjeta
     if (r.verificado === false) return ['nv', norm(r.vrid), norm(r.tipo), norm(r.sitio)].join('|');
     // ID estable: el uuid de la foto del defecto (no cambia entre escaneos ni entre pestañas)
     // 1.8.0: incluye el tipo, para que un mismo reporte con 2 tipos (misma foto) no se pise
+    // 1.9.0: va antes que el ID de GTDR para que los registros de la API caigan en la misma clave que los ya guardados
     if (r.idFotoDefecto) return ['foto', r.idFotoDefecto, norm(r.vrid), norm(r.tipo)].join('|');
+    if (r.idDefecto) return 'id:' + r.idDefecto;
     return [norm(r.vrid), norm(r.tipo), norm(r.sitio), normAA(r.aa), r.fecha || ''].join('|');
   }
 
@@ -260,7 +283,8 @@
     // 1.8.4: el sitio que liberó ya NO se rellena con el del panel. Solo se toma de GTDR ("Last TDR release at").
     // Barrera: el sitio que muestra la página debe coincidir con el del panel
     // 1.8.5: en la vista Reported el origen es el OTRO sitio (al que le reportamos): no se compara con el panel
-    if (r.sitioLiberacion && sitioCfg && r.sitioLiberacion !== sitioCfg && tipoVista(r.vista) !== 'Reported')
+    // 1.9.0: la API trae el sitio exacto de cada consulta: no se compara con el panel
+    if (fuente !== 'api' && r.sitioLiberacion && sitioCfg && r.sitioLiberacion !== sitioCfg && tipoVista(r.vista) !== 'Reported')
       r = Object.assign({}, r, { avisoSitio: 'La página dice ' + r.sitioLiberacion + ' y el panel dice ' + sitioCfg });
     let k = claveRegistro(r);
     // 1.8.4: el mismo reporte con y sin foto de defecto no se guarda dos veces
@@ -286,15 +310,22 @@
     let discrepancia = prev.discrepancia || '';
     let dif = [];
     if (prev.verificado === true && r.verificado === true) {
-      dif = ['aa', 'fecha', 'comentario', 'tipo', 'sitio'].filter(c => prev[c] && r[c] && norm(prev[c]) !== norm(r[c]));
+      // 1.9.0: la hora puede variar 1 s entre la página y la API (redondeo): no es discrepancia
+      dif = ['aa', 'fecha', 'comentario', 'tipo', 'sitio'].filter(c => prev[c] && r[c] && (c === 'fecha'
+        ? Math.abs((parseFecha(prev[c]) || 0) - (parseFecha(r[c]) || 0)) > 2000 : norm(prev[c]) !== norm(r[c])));
       if (dif.length) {
         const txt = dif.map(c => c + ': "' + String(prev[c]).slice(0, 40) + '" -> "' + String(r[c]).slice(0, 40) + '"').join('; ');
-        discrepancia = (fuente === 'manual' ? 'Corregido en captura manual: ' : '') + txt;
-      } else if (fuente === 'manual') discrepancia = '';
+        discrepancia = (fuente === 'manual' ? 'Corregido en captura manual: ' : fuente === 'api' ? 'Corregido por la API de GTDR: ' : '') + txt;
+      } else if (fuente === 'manual' || fuente === 'api') discrepancia = '';
     }
     const fuenteNueva = prev.fuente && prev.fuente !== fuente ? [...new Set((prev.fuente + '+' + fuente).split('+'))].join('+') : fuente;
     DB[k] = Object.assign({}, prev, limpiar(r), { _k: k, fuente: fuenteNueva, capturado: new Date().toISOString(),
-      vistas: [...new Set([...vistasDe(prev), ...vistasDe(r)])] });
+      vistas: [...new Set([...vistasDe(prev), ...vistasDe(r)])],
+      // 1.9.0: las fotos se suman (antes una lectura sin foto de defecto borraba la URL guardada)
+      fotos: [...new Set([...(Array.isArray(prev.fotos) ? prev.fotos : []), ...(Array.isArray(r.fotos) ? r.fotos : [])])] });
+    if (!DB[k].fotos.length) delete DB[k].fotos;
+    // 1.9.0: si la hora solo difiere por redondeo, se conserva la ya guardada (los grupos "mismo segundo" no cambian)
+    if (prev.fecha && r.fecha && prev.fecha !== r.fecha && Math.abs((parseFecha(prev.fecha) || 0) - (parseFecha(r.fecha) || 0)) <= 2000) DB[k].fecha = prev.fecha;
     DB[k].discrepancia = discrepancia;
     quitarGemelos.forEach(q => unirGemelo(k, q));
     // Auditoría: una captura manual de un registro pendiente de auditar lo marca OK o DISCREPANCIA
@@ -302,11 +333,244 @@
       DB[k].auditado = dif.length ? 'DISCREPANCIA' : 'OK';
       AUD = AUD.filter(x => x !== k); guardarAud();
     }
+    return k;
   }
   function limpiar(r) {
     const o = {};
     Object.keys(r).forEach(k => { if (r[k] !== '' && r[k] != null && !(Array.isArray(r[k]) && !r[k].length)) o[k] = r[k]; });
     return o;
+  }
+
+
+  // =====================================================================
+  // 3b. ESCANEO POR LA API DE GTDR (1.9.0)
+  // La página de GTDR pide los defectos a /gtdr/graphql con tu sesión. El script hace la MISMA consulta
+  // (solo lectura) para QYY7 y TLC1 en Assigned, Disputed y Reported. No abre tarjetas ni cambia el sitio.
+  // =====================================================================
+  const GQL_DEFECTS = "query defects($siteId: String!, $nextPageToken: String, $status: DefectStatusFilter!, $type: String) {\n  LoadDefectData: defects(input: {siteId: $siteId, nextPageToken: $nextPageToken, filter: {status: $status, type: $type}}) {\n    defects {\n      defectId createdByUser createdAtTime expirationTime originSite discoveredAtSite disputingSite defectType defectSubType\n      name defectDescription lastEventUserId\n      loadIdentifier { type value __typename }\n      disputeContext { disputeReason disputeComment __typename }\n      photoReferences { description location { authority identifier __typename } __typename }\n      upstreamTDREvent { siteId photoReference { description location { authority identifier __typename } __typename } __typename }\n      __typename\n    }\n    nextPageToken\n    __typename\n  }\n}";
+  let escaneandoApi = false;
+  const fmtGtdrParts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true });
+  // Mismo formato que muestra GTDR: "12-02-2026 11:09:30 PM CST"
+  function fmtGtdr(ms) {
+    if (!ms) return '';
+    const p = {};
+    fmtGtdrParts.formatToParts(new Date(Math.floor(ms / 1000) * 1000)).forEach(x => { p[x.type] = x.value; });
+    return `${p.month}-${p.day}-${p.year} ${+p.hour}:${p.minute}:${p.second} ${String(p.dayPeriod || '').toUpperCase()} CST`;
+  }
+  const tipoLegible = t => String(t || '').replace(/([a-z])([A-Z])/g, '$1 $2').trim();
+  const uuidDe = ident => { const m = String(ident || '').match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//i); return m ? m[1].toLowerCase() : ''; };
+
+  function desdeGraphql(d, sitioConsulta, est, pos, ahoraIso) {
+    const [estApi, segUrl, nombreVista] = est;
+    const ident = p => p && p.location && p.location.identifier;
+    const fotosDef = (d.photoReferences || []).map(ident).filter(Boolean);
+    const up = d.upstreamTDREvent;
+    const fotoCarga = up && ident(up.photoReference);
+    const dc = d.disputeContext;
+    const hayDisputa = !!(dc && (dc.disputeReason || dc.disputeComment));
+    const tipo = tipoLegible(d.defectType);
+    const li = d.loadIdentifier || {};
+    const reportado = estApi === 'REPORTED';
+    const r = {
+      idDefecto: d.defectId || '',
+      tipo, subtipo: d.defectSubType || '', tipoDetalle: tipo, sitioDetalle: d.discoveredAtSite || '',
+      sinUpstream: !up, sitio: d.discoveredAtSite || '',
+      // En Reported el "origen" es el sitio al que le reportamos
+      sitioLiberacion: reportado ? (d.originSite || '') : ((up && up.siteId) || ''),
+      sitioAsignado: d.originSite || '',
+      vrid: String(li.value || '').toUpperCase(), tipoId: li.type === 'ISAID' ? 'ISAID' : 'VRID',
+      aa: d.createdByUser || '', fecha: fmtGtdr(d.createdAtTime),
+      comentario: d.defectDescription || '',
+      fotos: [...fotosDef, fotoCarga].filter(Boolean).map(f => CFG.api.fotoBase + f),
+      idFotoDefecto: fotosDef.map(uuidDe).find(Boolean) || '', idFotoCarga: uuidDe(fotoCarga),
+      verificado: true, estadoCaptura: 'OK (API de GTDR)',
+      vista: segUrl + ' | API ' + sitioConsulta, vistas: [nombreVista],
+      vence: d.expirationTime ? new Date(d.expirationTime).toISOString() : '',
+      estadoApi: estApi, vistoApi: ahoraIso, sitioConsulta, posLista: pos + 1, vecesEnLista: 1,
+    };
+    if (hayDisputa) {
+      const datos = { disputadoPor: d.lastEventUserId || '', comentarioDisputa: dc.disputeComment || '',
+        motivoDisputa: CFG.api.motivos[dc.disputeReason] || dc.disputeReason || '' };
+      // En Assigned, una disputa que todavía aparece ya no está vigente (el defecto volvió a contar)
+      if (estApi === 'ASSIGNED') r.disputaAnterior = [datos.disputadoPor, datos.motivoDisputa, datos.comentarioDisputa].filter(Boolean).join(' · ');
+      else Object.assign(r, datos);
+    }
+    return r;
+  }
+
+  async function consultarGtdr(sitio, estApi, token) {
+    const res = await W.fetch(location.origin + CFG.api.url, {
+      method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ operationName: 'defects', query: GQL_DEFECTS, variables: { siteId: sitio, nextPageToken: token || null, status: estApi, type: null } }),
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const txt = await res.text();
+    let j;
+    try { j = JSON.parse(txt); } catch (e) { throw new Error('respuesta no válida (¿se venció la sesión?)'); }
+    if (j.errors && j.errors.length) throw new Error(String(j.errors[0].message || 'error de GTDR').slice(0, 140));
+    const d = j.data && j.data.LoadDefectData;
+    if (!d) throw new Error('respuesta sin datos');
+    return d;
+  }
+
+  // Lee las 3 vistas de cada sitio propio y guarda todo con las mismas reglas de siempre (upsert por _k)
+  async function escanearApi(origen) {
+    if (escaneandoApi || escaneando) return null;
+    if (origen === 'auto' && Date.now() - (+GM_getValue('gtdr_api_lock', 0) || 0) < 90000) return null; // otra pestaña está escaneando
+    GM_setValue('gtdr_api_lock', Date.now());
+    escaneandoApi = true;
+    const t0 = Date.now(), ahoraIso = new Date().toISOString();
+    const resumen = {}, errores = [], completos = new Set(), recibidos = [], vistos = new Set(), nuevos = [];
+    let info = null;
+    try {
+      // Primero se lee lo que otras pestañas hayan guardado, para no pisarlo
+      try { DB = JSON.parse(GM_getValue(CFG.storeKey, '{}')) || {}; } catch (e) { /* se queda lo que hay en memoria */ }
+      for (const est of CFG.api.estados) for (const sitio of CFG.sitiosPropios) {
+        const clave = sitio + ' ' + est[2];
+        let tok = null, pag = 0, ok = true;
+        const lote = [];
+        try {
+          do {
+            const d = await consultarGtdr(sitio, est[0], tok);
+            const defs = d.defects || [];
+            defs.forEach(x => lote.push(x));
+            tok = d.nextPageToken; pag++;
+            if (!defs.length) break;
+          } while (tok && pag < CFG.api.maxPaginas);
+          if (tok && pag >= CFG.api.maxPaginas) { ok = false; errores.push(clave + ': demasiadas páginas'); }
+        } catch (e) { ok = false; errores.push(clave + ': ' + e.message); }
+        resumen[clave] = ok ? lote.length : 'error';
+        if (ok) completos.add(sitio + '|' + est[0]);
+        lote.forEach((x, i) => recibidos.push({ x, sitio, est, i }));
+      }
+      const antes = new Set(Object.keys(DB));
+      recibidos.forEach(({ x, sitio, est, i }) => {
+        const r = desdeGraphql(x, sitio, est, i, ahoraIso);
+        const k = upsert(r, 'api');
+        const rec = k && DB[k];
+        if (!rec) return;
+        vistos.add(k);
+        if (!antes.has(k) && !nuevos.includes(k)) nuevos.push(k);
+        const hist = Array.isArray(rec.estadosApi) ? rec.estadosApi : String(rec.estadosApi || '').split(' | ').filter(Boolean);
+        if (hist[hist.length - 1] !== est[0]) hist.push(est[0]);
+        rec.estadosApi = hist;
+        delete rec.ausenteApi;
+        // Volvió a Assigned: la disputa que tenía guardada ya no está vigente
+        if (est[0] === 'ASSIGNED' && rec.disputadoPor) {
+          rec.disputaAnterior = rec.disputaAnterior || [rec.disputadoPor, rec.motivoDisputa, rec.comentarioDisputa].filter(Boolean).join(' · ');
+          delete rec.disputadoPor; delete rec.comentarioDisputa; delete rec.motivoDisputa;
+        }
+      });
+      // Lo que ya no aparece en una consulta completa se marca (sirve para deducir si la disputa se resolvió)
+      Object.values(DB).forEach(rec => {
+        if (!rec.estadoApi || vistos.has(rec._k) || rec.ausenteApi) return;
+        if (completos.has((rec.sitioConsulta || '') + '|' + rec.estadoApi)) rec.ausenteApi = ahoraIso;
+      });
+      guardar();
+      info = { ts: ahoraIso, ms: Date.now() - t0, resumen, errores, total: vistos.size, nuevos: nuevos.length, origen: origen || 'manual' };
+      GM_setValue('gtdr_api_ultimo', JSON.stringify(info));
+    } finally {
+      escaneandoApi = false;
+      GM_setValue('gtdr_api_lock', 0);
+    }
+    return info;
+  }
+
+  // Estado del defecto en GTDR, deducido de los escaneos por API (la API no dice si una disputa se aceptó)
+  function estadoGtdr(r) {
+    if (!r.estadoApi) return '';
+    const ahora = Date.now(), vence = r.vence ? Date.parse(r.vence) : 0;
+    const dias = vence ? Math.ceil((vence - ahora) / 86400000) : null;
+    const txtVence = dias == null ? '' : dias > 0 ? ' · vence en ' + dias + ' d' : ' · vencido';
+    const hist = Array.isArray(r.estadosApi) ? r.estadosApi : String(r.estadosApi || '').split(' | ');
+    if (r.ausenteApi) {
+      const fuera = Date.parse(r.ausenteApi);
+      if (vence && fuera >= vence) return 'Ya no aparece en GTDR (venció o se resolvió antes del siguiente escaneo)';
+      if (r.estadoApi === 'OPEN_DISPUTE') return 'Salió de Disputed antes de vencer: disputa resuelta (deducido)';
+      if (r.estadoApi === 'ASSIGNED') return 'Salió de Assigned antes de vencer (deducido)';
+      return 'Ya no aparece en GTDR';
+    }
+    if (r.estadoApi === 'OPEN_DISPUTE') return 'En disputa' + txtVence;
+    if (r.estadoApi === 'ASSIGNED') return (hist.includes('OPEN_DISPUTE') ? 'Regresó a Assigned: disputa rechazada (deducido)' : 'Asignado sin disputa') + txtVence;
+    if (r.estadoApi === 'REPORTED') return 'Reportado a otro sitio' + txtVence;
+    return '';
+  }
+
+  // Escaneo automático: al abrir GTDR y luego cada CFG.api.cadaMin minutos
+  function ultimoApi() { try { return JSON.parse(GM_getValue('gtdr_api_ultimo', '') || 'null'); } catch (e) { return null; } }
+  async function escanearApiConAviso(origen) {
+    if (escaneandoApi) return;
+    if (origen !== 'auto') estado('Leyendo GTDR por la API…', 'info');
+    let info = null;
+    try { info = await escanearApi(origen); } catch (e) { estado('⚠ No se pudo leer la API de GTDR: ' + e.message, 'aviso'); return; }
+    if (!info) return;
+    if (info.errores.length) estado('⚠ Escaneo por API incompleto: ' + info.errores.join(' · '), 'aviso');
+    else estado(`Listo: ${info.total} defectos leídos por la API en ${(info.ms / 1000).toFixed(1)} s` + (info.nuevos ? ` (${info.nuevos} nuevos)` : '') + '.', 'ok');
+    programarRender();
+  }
+  let autoApiIniciado = false;
+  function iniciarAutoApi() {
+    if (autoApiIniciado || !CFG.api.activo || !ES_GTDR) return;
+    autoApiIniciado = true;
+    const toca = () => { const u = ultimoApi(); return !u || !u.ts || Date.now() - Date.parse(u.ts) >= CFG.api.cadaMin * 60000 - 60000; };
+    setTimeout(() => { if (toca()) escanearApiConAviso('auto'); }, CFG.api.esperaInicialMs);
+    setInterval(() => { if (toca()) escanearApiConAviso('auto'); }, 10 * 60000);
+  }
+
+  // =====================================================================
+  // 3c. ENTREGA AL DASHBOARD DE HARMONY (1.9.0)
+  // En la página del dashboard el script no muestra panel: le pasa los registros a la página con el evento
+  // "gtdr:import" (detail = texto JSON) y espera "gtdr:import:result". La página los guarda con su propia sesión.
+  // =====================================================================
+  function filasParaDashboard() {
+    const { recs } = detectar();
+    return recs.map(r => { const o = {}; COLS.forEach(c => { const v = r[c]; o[c] = Array.isArray(v) ? v.join(' | ') : (v && typeof v === 'object') ? JSON.stringify(v) : (v == null ? '' : String(v)); }); return o; });
+  }
+  function avisoPuente(txt, ok) {
+    if (!document.body) return;
+    let d = document.getElementById('gtdr-puente-aviso');
+    if (!d) {
+      d = document.createElement('div');
+      d.id = 'gtdr-puente-aviso';
+      d.setAttribute('role', 'status');
+      d.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483646;background:#232f3e;color:#fff;font:13px/1.4 Arial,sans-serif;padding:10px 14px;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.3);max-width:360px';
+      document.body.appendChild(d);
+    }
+    d.style.borderLeft = '4px solid ' + (ok ? '#1d8102' : '#ff9900');
+    d.textContent = txt;
+    clearTimeout(d._t); d._t = setTimeout(() => d.remove(), 9000);
+  }
+  function iniciarPuente() {
+    let respondido = false, intentos = 0, enviadas = 0;
+    const enviar = () => {
+      let filas;
+      try { filas = filasParaDashboard(); } catch (e) { console.warn('[GTDR-dup] No se pudieron preparar los datos para el dashboard:', e); return; }
+      enviadas = filas.length;
+      const detail = JSON.stringify({ source: 'gtdr-tm', version: VERSION, exportedAt: new Date().toISOString(), ultimoEscaneoApi: (ultimoApi() || {}).ts || '', rows: filas });
+      document.dispatchEvent(new CustomEvent('gtdr:import', { detail }));
+    };
+    document.addEventListener('gtdr:import:result', ev => {
+      let d = {};
+      try { d = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : (ev.detail || {}); } catch (e) { d = {}; }
+      respondido = true;
+      const res = { ts: new Date().toISOString(), host: location.host, enviados: enviadas, recibidos: d.received, nuevos: d.inserted, actualizados: d.updated, errores: (d.errors || []).length };
+      GM_setValue('gtdr_puente_ultimo', JSON.stringify(res));
+      const ok = !res.errores;
+      avisoPuente('GTDR → dashboard: ' + (d.received != null ? d.received : enviadas) + ' registros' + (d.inserted != null ? ` (${d.inserted} nuevos, ${d.updated || 0} actualizados)` : '') + (ok ? '.' : ` · ${res.errores} con error.`), ok);
+    });
+    // La página puede pedir los datos cuando su receptor esté listo
+    const pedir = () => { respondido = false; intentos = 0; enviar(); };
+    document.addEventListener('gtdr:ready', pedir);
+    document.addEventListener('gtdr:request', pedir);
+    const ciclo = () => {
+      if (respondido) return;
+      if (intentos >= CFG.puente.intentos) { console.info('[GTDR-dup] El dashboard no respondió a "gtdr:import".'); return; }
+      intentos++; enviar();
+      setTimeout(ciclo, CFG.puente.cadaMs);
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(ciclo, 1500));
+    else setTimeout(ciclo, 1500);
   }
 
   // =====================================================================
@@ -787,7 +1051,7 @@
   // Es la forma más confiable: el clic es real y el detalle siempre corresponde a la tarjeta.
   let tarjetaManual = null, firmaManual = '', timerManual = null;
   document.addEventListener('click', ev => {
-    if (!ev.isTrusted || escaneando || enPanel(ev.target)) return;
+    if (!ES_GTDR || !ev.isTrusted || escaneando || enPanel(ev.target)) return;
     if (!GM_getValue('gtdr_captura_manual', true)) return;
     const card = tarjetaDe(ev.target);
     if (!card) return;
@@ -954,6 +1218,7 @@
     const todos = Object.values(DB);
     todos.forEach(r => { r.grupos = []; r.severidad = ''; r.accion = ''; r.errorCaptura = ''; r.confirmacion = ''; r.todoDisputado = false; r.dupSoportado = false; r.sinOriginal = false; r.causa = causaDe(r);
       r.direccion = direccionDe(r); r.categoria = categoriaDe(r); r.vistas = vistasDe(r); r.gruposPropios = []; r.esDupPropio = false;
+      r.estadoDisputa = estadoGtdr(r); // 1.9.0
       if (!r.ts && r.fecha) r.ts = parseFecha(r.fecha); });
 
     // R0 – ERROR DE CAPTURA: el mismo AA + misma fecha al SEGUNDO + mismo comentario en VRIDs distintos
@@ -1176,7 +1441,9 @@
   const COLS = ['_k', 'idDefecto', 'tipo', 'subtipo', 'tipoDetalle', 'sitioDetalle', 'sinUpstream', 'sitio', 'sitioLiberacion', 'vrid', 'aa', 'fecha', 'causa', 'comentario',
     'disputadoPor', 'comentarioDisputa', 'motivoDisputa', 'estadoDisputa', 'fotos', 'grupos', 'severidad', 'accion',
     'confirmacion', 'confianza', 'avisos', 'verificado', 'estadoCaptura', 'errorCaptura', 'discrepancia', 'auditado',
-    'idFotoDefecto', 'idFotoCarga', 'vista', 'vecesEnLista', 'fuente', 'posLista', 'capturado', 'direccion', 'categoria', 'tipoId', 'vistas', 'gruposPropios'];
+    'idFotoDefecto', 'idFotoCarga', 'vista', 'vecesEnLista', 'fuente', 'posLista', 'capturado', 'direccion', 'categoria', 'tipoId', 'vistas', 'gruposPropios',
+    // 1.9.0: datos de la API de GTDR
+    'sitioAsignado', 'vence', 'estadosApi', 'vistoApi', 'ausenteApi', 'disputaAnterior'];
 
   function descargar(nombre, contenido, tipo) {
     const blob = new Blob([contenido], { type: tipo });
@@ -1585,16 +1852,19 @@
         <div id="gtdr-estado" role="status" aria-live="polite" class="gtdr-msg gtdr-msg-info">Listo para empezar.</div>
 
         <div role="tabpanel" id="gtdr-p-inicio" aria-labelledby="gtdr-t-inicio">
+          <div id="gtdr-api-din"></div>
+          <details class="gtdr-manual-scan"><summary><b>Escaneo con clics (respaldo)</b></summary>
           <div class="campo">
             <label for="gtdr-sitio"><b>1. Sitio que liberó</b></label>
             <input id="gtdr-sitio" type="text" placeholder="QYY7" maxlength="6" autocomplete="off" aria-describedby="gtdr-sitio-ayuda">
             <span class="muted" id="gtdr-sitio-ayuda">Cámbialo antes de escanear otro sitio.</span>
           </div>
           <p><b>2. Leer los defectos</b></p>
-          <button class="b prim" data-accion="scan-all">Escanear todo</button>
+          <button class="b" data-accion="scan-all">Escanear todo</button>
           <button class="b" data-accion="scan-vis">Solo los visibles</button>
           <label class="chk"><input type="checkbox" id="gtdr-manual">
-            <span><b>Captura manual</b><br><span class="muted">Guarda el defecto cada vez que tú das clic en una tarjeta. Es lo más confiable.</span></span></label>
+            <span><b>Captura manual</b><br><span class="muted">Guarda el defecto cada vez que tú das clic en una tarjeta.</span></span></label>
+          </details>
           <div id="gtdr-inicio-din"></div>
         </div>
 
@@ -1607,7 +1877,7 @@
           <h3>Exportar</h3>
           <div class="herr">
             <button class="b prim" data-accion="csv">Exportar CSV</button><span>4 columnas: fecha, VRID, login y causa. Solo datos confiables.</span>
-            <button class="b" data-accion="csv-full">CSV completo</button><span>Todas las columnas. Es el que se sube a Harmony.</span>
+            <button class="b" data-accion="csv-full">CSV completo</button><span>Todas las columnas. Respaldo: el dashboard recibe los datos solo cuando lo abres.</span>
             <button class="b" data-accion="json">JSON</button><span>Respaldo técnico.</span>
           </div>
           <h3>Revisión técnica</h3>
@@ -1679,6 +1949,7 @@
       if (b.dataset.tab && !b.dataset.accion) { elegirTab(b.dataset.tab); return; }
       const acc = b.dataset.accion;
       if (acc === 'ir') elegirTab(b.dataset.tab, true);
+      else if (acc === 'api-scan') escanearApiConAviso('manual');
       else if (acc === 'scan-all') iniciarEscaneo(true);
       else if (acc === 'scan-vis') iniciarEscaneo(false);
       else if (acc === 'csv') { exportarCSVSimple(); exportadoN = Object.keys(DB).length; render(); }
@@ -1986,7 +2257,7 @@
 
     // ---- Pasos ----
     const p1 = !!sitio, p2 = recs.length > 0, p3 = p2 && !pendG.length && !nBaja && !audPend.length, p4 = p3 && exportadoN === todosRecs.length;
-    const pasos = [['Sitio', p1], ['Escanear', p2], ['Revisar', p3], ['Exportar', p4]];
+    const pasos = [['Leer GTDR', p2], ['Revisar', p3], ['Exportar', p4]]; // 1.9.0: el sitio ya no es un paso (la API lee QYY7 y TLC1)
     const actual = pasos.findIndex(x => !x[1]);
     panel.querySelector('#gtdr-pasos').innerHTML = pasos.map(([t, ok], i) =>
       `<li class="${ok ? 'hecho' : i === actual ? 'actual' : ''}">${ok ? '✓' : i + 1}. ${t}<span class="sr">${ok ? ' (hecho)' : i === actual ? ' (paso actual)' : ''}</span></li>`).join('');
@@ -2000,10 +2271,31 @@
     pill.hidden = !pendG.length;
     pill.textContent = pendG.length + ' por revisar';
 
+    // ---- Inicio: escaneo por API (1.9.0) ----
+    const apiDin = panel.querySelector('#gtdr-api-din');
+    if (apiDin) {
+      const u = ultimoApi();
+      const cuando = t => t ? new Date(t).toLocaleString('es-MX', { timeZone: 'America/Mexico_City', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+      const porSitio = u && u.resumen ? CFG.sitiosPropios.map(s => `<b>${esc(s)}</b>: ` + CFG.api.estados.map(([, , v]) => {
+        const n = u.resumen[s + ' ' + v]; return (n === 'error' ? '⚠' : (n == null ? '–' : n)) + ' ' + ({ Assigned: 'asignados', Disputed: 'en disputa', Reported: 'reportados' }[v]);
+      }).join(' · ')).join('<br>') : '';
+      const vigentesA = todosRecs.filter(r => r.estadoApi === 'ASSIGNED' && !r.ausenteApi && r.direccion !== 'Inbound')
+        .sort((a, b) => String(a.vence || '').localeCompare(String(b.vence || '')));
+      const dias = r => r.vence ? Math.ceil((Date.parse(r.vence) - Date.now()) / 86400000) : null;
+      const pu = (() => { try { return JSON.parse(GM_getValue('gtdr_puente_ultimo', '') || 'null'); } catch (e) { return null; } })();
+      apiDin.innerHTML = `
+        <p><b>⚡ Escaneo automático</b><br><span class="muted">Lee QYY7 y TLC1 (Assigned, Disputed y Reported) con la API de GTDR al abrir la página y cada ${CFG.api.cadaMin / 60} h. No necesitas cambiar el sitio.</span></p>
+        <button class="b prim" data-accion="api-scan"${escaneandoApi ? ' disabled' : ''}>${escaneandoApi ? 'Leyendo…' : '⚡ Escanear por API'}</button>
+        ${u ? `<p class="muted">Último: <b>${esc(cuando(u.ts))}</b> (${(u.ms / 1000).toFixed(1)} s, ${esc(u.total)} defectos${u.nuevos ? ', ' + esc(u.nuevos) + ' nuevos' : ''})<br>${porSitio}</p>` : '<p class="muted">Todavía no hay escaneo por API.</p>'}
+        ${u && u.errores && u.errores.length ? `<p class="gtdr-msg gtdr-msg-aviso">⚠ ${u.errores.map(esc).join('<br>')}</p>` : ''}
+        ${vigentesA.length ? `<p class="gtdr-msg gtdr-msg-aviso"><b>${vigentesA.length} asignado(s) sin disputa.</b> GTDR los borra al vencer:<br>${vigentesA.slice(0, 5).map(r =>
+          `${esc(r.vrid)} · ${esc(r.tipo)} · ${esc(normAA(r.aa))} · <b>${dias(r) == null ? 'sin fecha' : dias(r) > 0 ? 'vence en ' + dias(r) + ' d' : 'vencido'}</b>`).join('<br>')}${vigentesA.length > 5 ? '<br>…y ' + (vigentesA.length - 5) + ' más' : ''}</p>` : ''}
+        ${pu ? `<p class="muted">Dashboard: último envío ${esc(cuando(pu.ts))}, ${esc(pu.recibidos != null ? pu.recibidos : pu.enviados)} registros${pu.nuevos != null ? ' (' + esc(pu.nuevos) + ' nuevos)' : ''}.</p>` : ''}`;
+    }
+
     // ---- Inicio ----
     let sig, btn = '';
-    if (!sitio) sig = 'Escribe el <b>sitio que liberó</b> (por ejemplo QYY7) y presiona Enter.';
-    else if (!recs.length) sig = 'Presiona <b>Escanear todo</b>. No cambies de página mientras escanea.';
+    if (!recs.length) sig = 'Presiona <b>⚡ Escanear por API</b>. Lee QYY7 y TLC1 en unos segundos.';
     else if (audPend.length) { sig = `Termina la <b>auditoría</b>: da clic en las ${audPend.length} tarjetas con la etiqueta azul en la página.`; btn = '<button class="b" data-accion="ir" data-tab="cal">Ver auditoría</button>'; }
     else if (nBaja) { sig = `Hay <b>${nBaja} registro(s) no confiables</b>. Vuelve a capturarlos.`; btn = '<button class="b" data-accion="ir" data-tab="cal">Ver cuáles</button>'; }
     else if (pendG.length) { sig = `Revisa <b>${pendG.length} grupo(s)</b> de posibles duplicados.`; btn = '<button class="b" data-accion="ir" data-tab="dup">Revisar duplicados</button>'; }
@@ -2078,7 +2370,7 @@
       <span class="det">${yaDisputado(r) ? '⚑ Disputado por ' + esc(normAA(r.disputadoPor)) + (r.comentarioDisputa ? ' ("' + esc(r.comentarioDisputa) + '")' : '') : 'Sin disputa'}${r.esDupPropio ? ' · <b>posible duplicado de nuestro AA</b>' : ''}</span></li>`;
     const porRecapturar = arr => arr.length ? `<div class="gtdr-msg gtdr-msg-aviso"><b>${arr.length} por recapturar</b> (no confiables): no se usan en los desgloses hasta que los vuelvas a capturar. Activa la captura manual y da clic en cada tarjeta:
       <ul class="lista">${arr.slice(0, 10).map(r => `<li><span class="vrid">${esc(r.vrid || '?')}</span>${r.tipoId === 'ISAID' ? ' (ISAID)' : ''} · ${esc(r.tipo || '')}<br><span class="det">${esc((r.avisos || '').split('; ')[0])}</span></li>`).join('')}</ul></div>` : '';
-    const destino = r => r.tipoId === 'ISAID' ? 'Proveedor (ISAID)' : r.sinUpstream ? 'Sin sitio de origen' : r.sitioLiberacion || 'Sin dato';
+    const destino = r => r.tipoId === 'ISAID' ? 'Proveedor (ISAID)' : (r.sitioAsignado && !esPropio(r.sitioAsignado)) ? r.sitioAsignado : r.sinUpstream ? 'Sin sitio de origen' : r.sitioLiberacion || 'Sin dato';
     panel.querySelector('#gtdr-p-prop').innerHTML = `
       <p class="muted">Defectos que reportaron <b>nuestros AA</b> (${esc(CFG.sitiosPropios.join(', '))}). No entran a los duplicados ni a los defectos reales de las otras pestañas.</p>
       <h3>Autoasignados (${autoTodos.length})</h3>
@@ -2108,8 +2400,11 @@
     colocarBanner();
   }
 
+  // 1.9.0: fuera de GTDR (página del dashboard) solo se entregan los datos
+  if (!ES_GTDR) { iniciarPuente(); return; }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', crearPanel);
   else crearPanel();
   // Las SPAs pueden reemplazar el body: reintentar
   setInterval(() => { if (!document.getElementById('gtdr-dup-panel')) { panel = null; crearPanel(); } }, 3000);
+  iniciarAutoApi();
 })();
