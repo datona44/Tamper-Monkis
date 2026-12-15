@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SSP OB · Prioridad CPT + Stages TLC1/QYY7
 // @namespace    https://trans-logistics.amazon.com/
-// @version      3.0.1
+// @version      3.0.2
 // @description  Ordena las cargas del Outbound Dock por CPT, las colorea por cercanía (rojo <1h, amarillo 1–3h, verde >3h, negro RLB1 sin carrier), alerta también las unidades del otro nodo (TLC1 ⇄ QYY7, multi-picking) y muestra los pallets en STG por destino. Incluye Bug Service.
 // @author       datonat (consulta GraphQL de Stages basada en "OB Stages Finder" de jrgmz)
 // @match        https://trans-logistics.amazon.com/ssp/dock/*
@@ -118,12 +118,17 @@
  * CAMBIOS v3.0.1
  *  - Archivo renombrado a SSP_OB_Prioridad_CPT_Stages.user.js: "Instalar actualización" abre el instalador de Tampermonkey.
  *  - Avisos y mensajes abajo a la derecha, creciendo hacia arriba.
+ *
+ * CAMBIOS v3.0.2
+ *  - Caja en sitio por estado: Ready For Loading, Loading In Progress y Finished Loading cuentan como caja anclada,
+ *    aunque la celda Trailer no tenga ✓. Con SDT más temprano que el CPT, manda el SDT.
+ *  - ⚙ Control → "Ready / Loading = caja en sitio" (encendido por defecto).
  */
 
 (function () {
   'use strict';
 
-  const VERSION = '3.0.1';
+  const VERSION = '3.0.2';
   const TAG = '[OB-PRIO]';
   const PATH = location.pathname;
   const PAGE = /\/ssp\/dock\/hrz\/ob/i.test(PATH) ? 'OB'
@@ -137,7 +142,8 @@
     RED_MAX: 60,       // 0 – 60 min    → ROJO
     YELLOW_MAX: 180,   // 60 – 180 min  → AMARILLO   · > 180 min → VERDE · CPT pasado → VENCIDO
     RECALC_MS: 30000,
-    SDT_DIFF_MIN: 1,          // SDT y CPT se consideran distintos si difieren en más de 1 min
+    SDT_DIFF_MIN: 1,
+    ONSITE_STATUS_REGEX: /ready for loading|loading in progress|in progress|finished loading|loaded|cargando|cargad/i,          // SDT y CPT se consideran distintos si difieren en más de 1 min
     USER_PAUSE_MS: 10000,     // No reordenar 10 s después de un clic en la tabla
     DATE_ORDER: 'MDY',
 
@@ -698,7 +704,7 @@
    * ===================================================================== */
   const CLS = ['sspcpt-over', 'sspcpt-red', 'sspcpt-yellow', 'sspcpt-green', 'sspcpt-rlb', 'sspcpt-done', 'sspcpt-sdt'];
   const DEF_PREFS = { sortOn: true, doneMode: 'bottom', min: false, pos: null, tab: 'ctl', showAll: true, bgReloadMin: 0, depOn: true, depShift: null, stgMin: CONFIG.STAGES_DEFAULT_MIN,
-                      stgSort: 'dest', stgOnlyLoads: false, stgAdd: {}, stgDel: {}, limitMode: 'site', limitVer: 2, depOnlyLate: true };
+                      stgSort: 'dest', stgOnlyLoads: false, stgAdd: {}, stgDel: {}, limitMode: 'site', limitVer: 2, depOnlyLate: true, siteByStatus: true };
   const DEF_ALERTS = { on: true, sound: true, desk: true, title: true, over: true, red: true, rlb: true,
                        stgErr: true, cross: true, overRepeatMin: 10, rlbMin: 180 };
   const P = Object.assign({}, DEF_PREFS, GM_getValue(K.prefs, {}) || {});
@@ -981,7 +987,7 @@
       const now = new Date();
       const st = GM_getValue(K.stages, null);
       const counts = { over: 0, red: 0, yellow: 0, green: 0, rlb: 0, done: 0, nocpt: 0, sdt: 0, sdtOn: 0, sdtWait: 0 };
-      let siteRows = 0, siteYes = 0;
+      let siteRows = 0, siteYes = 0, siteByStatusN = 0;
       const destInfo = {};
       let total = 0, unparsed = 0, sample = '', multi = 0;
       const paused = Date.now() < S.busyUntil;
@@ -1011,14 +1017,18 @@
           const cptRaw = rawText(c[idx.cpt]);
           const cpt = parseCPT(cptRaw, now);
           const sdt = idx.sdt >= 0 ? parseCPT(rawText(c[idx.sdt]), now) : null;
-          const onSite = idx.trailer >= 0 ? trailerOnSite(c[idx.trailer]) : null;
-          if (idx.trailer >= 0 && rawText(c[idx.trailer])) { siteRows++; if (onSite) siteYes++; }
+          const chk = idx.trailer >= 0 ? trailerOnSite(c[idx.trailer]) : null;
+          const byStatus = !!P.siteByStatus && idx.status >= 0 && CONFIG.ONSITE_STATUS_REGEX.test(rawText(c[idx.status]));
+          const onSite = chk === true || byStatus ? true : chk;
+          const siteHow = chk === true ? '✓ en Trailer' : byStatus ? 'por estado: ' + rawText(c[idx.status]).replace(/\s*since\b.*$/i, '') : '';
+          if (idx.trailer >= 0 && rawText(c[idx.trailer])) { siteRows++; if (chk) siteYes++; }
+          if (byStatus) siteByStatusN++;
           const lim = loadLimit(cpt, sdt, onSite);
           const done = idx.status >= 0 && CONFIG.DONE_STATUS_REGEX.test(rawText(c[idx.status]));
           const rlb = idx.carrier >= 0 ? isRLB(rawText(c[idx.carrier])) : isRLB('', rawText(tr));
           const min = lim.t ? (lim.t - now) / 60000 : null;
           const bySdt = lim.src === 'SDT';
-          const siteTxt = onSite === true ? 'caja en sitio ✓' : onSite === false ? 'caja NO confirmada en sitio' : 'sin columna Trailer';
+          const siteTxt = onSite === true ? `caja en sitio (${siteHow})` : onSite === false ? 'caja NO confirmada en sitio' : 'sin columna Trailer';
           const limTitle = lim.diff
             ? `CPT ${fmtHM(cpt)} · SDT ${fmtHM(sdt)} · ${siteTxt}\n→ límite de carga: ${lim.src} ${fmtHM(lim.t)}` +
               (lim.wait ? '\nCambiará al SDT en cuanto la caja esté en el sitio' : '') +
@@ -1122,14 +1132,14 @@
       S.miss.car = idx.carrier < 0 ? (S.miss.car || 0) + 1 : 0;
       S.miss.node = !S.nodeOk ? (S.miss.node || 0) + 1 : 0;
       S.miss.trl = P.limitMode === 'site' && idx.trailer < 0 ? (S.miss.trl || 0) + 1 : 0;
-      const noChk = P.limitMode === 'site' && idx.trailer >= 0 && siteRows >= 5 && !siteYes;
+      const noChk = P.limitMode === 'site' && idx.trailer >= 0 && siteRows >= 5 && !siteYes && !siteByStatusN;
       if (!noChk) S.chkSince = 0; else if (!S.chkSince) S.chkSince = Date.now();
       const chkWarn = noChk && Date.now() - S.chkSince > 3 * 60000 && !S.chkWarned;
       if (chkWarn) S.chkWarned = true;
       if (!noChk) S.chkWarned = false;
       if (S.miss.trl === 3) BUG.warn('limit', 'Sin columna Trailer: no se puede confirmar la caja en sitio, manda el CPT');
       if (chkWarn) BUG.warn('limit', `En 3 min no detecté ✓ en ninguna de ${siteRows} cajas. Si alguna sí está en el sitio, mándame el reporte 🐞 (pestaña 🐞 Log → 📋 Copiar reporte)`);
-      S.site = { col: idx.trailer >= 0, rows: siteRows, yes: siteYes };
+      S.site = { col: idx.trailer >= 0, rows: siteRows, yes: siteYes, st: siteByStatusN };
       if (P.depOn && S.miss.adt === 3) BUG.warn('dep', 'Sin columna ADT: la hora de salida se toma de cuando la unidad deja de verse');
       if (S.miss.car === 3) BUG.warn('ob:findTable', 'Sin columna Carrier: RLB1 se detecta por texto de la fila');
       if (S.miss.node === 3) BUG.warn('cross', `No se confirmó si esta pestaña es TLC1 o QYY7 (pista: ${S.node || 'ninguna'}): elígelo en ⚙ Control`);
@@ -1175,7 +1185,8 @@
     out.push(`Columnas → cpt:${f.idx.cpt} sdt:${f.idx.sdt} dest:${f.idx.dest} status:${f.idx.status} vrid:${f.idx.vrid} carrier:${f.idx.carrier} adt:${f.idx.adt}`);
     out.push(`Límite de carga: ${LIMIT_NAMES[P.limitMode] || P.limitMode} · SDT ≠ CPT: ${S.res ? S.res.counts.sdt : '-'}` +
       ` (${S.res ? S.res.counts.sdtOn : '-'} manda SDT, ${S.res ? S.res.counts.sdtWait : '-'} esperan caja)` +
-      ` · columna Trailer: ${f.idx.trailer >= 0 ? f.idx.trailer : 'NO'} · cajas con ✓: ${S.site ? `${S.site.yes} de ${S.site.rows}` : '-'}`);
+      ` · columna Trailer: ${f.idx.trailer >= 0 ? f.idx.trailer : 'NO'} · cajas con ✓: ${S.site ? `${S.site.yes} de ${S.site.rows}` : '-'} · en sitio por estado: ${S.site ? S.site.st : '-'}` +
+      ` (${P.siteByStatus ? 'ON' : 'OFF'})`);
     const rows = [...f.table.tBodies].reduce((a, b) => a.concat([...b.rows]), []);
     const mains = rows.filter(r => isMainRow(r, f.idx));
     const len = document.querySelector('.dataTables_length select, select[name$="_length"]');
@@ -1189,14 +1200,17 @@
       const car = f.idx.carrier >= 0 ? rawText(c[f.idx.carrier]) : '-';
       const sr = f.idx.sdt >= 0 ? rawText(c[f.idx.sdt]) : '';
       const trc = f.idx.trailer >= 0 ? c[f.idx.trailer] : null;
-      const os = trailerOnSite(trc);
+      const osChk = trailerOnSite(trc);
+      const osSt = !!P.siteByStatus && f.idx.status >= 0 && CONFIG.ONSITE_STATUS_REGEX.test(rawText(c[f.idx.status]));
+      const os = osChk === true || osSt ? true : osChk;
       const lm = loadLimit(p, sr ? parseCPT(sr, now) : null, os);
-      out.push(`  Carga ${i + 1}: VRID="${f.idx.vrid >= 0 ? rawText(c[f.idx.vrid]) : '-'}" · CPT="${cr}" → ${p ? fmtDate(p) + ' ' + fmtHM(p) : 'NO LEÍDO'} · SDT="${sr || '-'}" → límite ${lm.t ? lm.src + ' ' + fmtHM(lm.t) : '-'}${lm.diff ? ' (≠)' : ''}${lm.wait ? ' (espera caja)' : ''} · Trailer="${trc ? rawText(trc) : '-'}" → ${os === true ? '✓ en sitio' : os === false ? 'sin ✓' : '-'} · Dest="${f.idx.dest >= 0 ? rawText(c[f.idx.dest]) : '-'}" → ${f.idx.dest >= 0 ? destKey(rawText(c[f.idx.dest])) : '-'} · Carrier="${car}" → ${isRLB(car) ? 'RLB1' : 'OK'} · Status="${f.idx.status >= 0 ? rawText(c[f.idx.status]) : '-'}"`);
+      out.push(`  Carga ${i + 1}: VRID="${f.idx.vrid >= 0 ? rawText(c[f.idx.vrid]) : '-'}" · CPT="${cr}" → ${p ? fmtDate(p) + ' ' + fmtHM(p) : 'NO LEÍDO'} · SDT="${sr || '-'}" → límite ${lm.t ? lm.src + ' ' + fmtHM(lm.t) : '-'}${lm.diff ? ' (≠)' : ''}${lm.wait ? ' (espera caja)' : ''} · Trailer="${trc ? rawText(trc) : '-'}" → ${osChk === true ? '✓ en sitio' : osSt ? 'en sitio por estado' : os === false ? 'sin ✓' : '-'} · Dest="${f.idx.dest >= 0 ? rawText(c[f.idx.dest]) : '-'}" → ${f.idx.dest >= 0 ? destKey(rawText(c[f.idx.dest])) : '-'} · Carrier="${car}" → ${isRLB(car) ? 'RLB1' : 'OK'} · Status="${f.idx.status >= 0 ? rawText(c[f.idx.status]) : '-'}"`);
     });
     const diffs = mains.map(r => {
       const c = r.cells, cp = parseCPT(rawText(c[f.idx.cpt]), now);
       const sd = f.idx.sdt >= 0 ? parseCPT(rawText(c[f.idx.sdt]), now) : null;
-      const os = trailerOnSite(f.idx.trailer >= 0 ? c[f.idx.trailer] : null);
+      const os0 = trailerOnSite(f.idx.trailer >= 0 ? c[f.idx.trailer] : null);
+      const os = os0 === true || (P.siteByStatus && f.idx.status >= 0 && CONFIG.ONSITE_STATUS_REGEX.test(rawText(c[f.idx.status]))) ? true : os0;
       const lm = loadLimit(cp, sd, os);
       return lm.diff ? `${f.idx.vrid >= 0 ? rawText(c[f.idx.vrid]) : '?'} CPT ${fmtHM(cp)} SDT ${fmtHM(sd)} caja ${os === true ? '✓' : os === false ? 'no' : '?'} → ${lm.src}` : null;
     }).filter(Boolean);
@@ -1702,6 +1716,7 @@
               <option value="early">Siempre el más temprano</option>
               <option value="cpt">Solo CPT</option>
             </select></div>
+          <label class="obp-sw"><input type="checkbox" data-pref="siteByStatus"><i></i>Ready / Loading = caja en sitio</label>
           <div class="obp-swrow"><span>🏷 Nodo de esta pestaña</span>
             <select data-node title="Normalmente se detecta solo por la columna Sort/Route">
               <option value="auto">Automático</option>${CONFIG.SITES.map(n => `<option value="${n}">${n}</option>`).join('')}
@@ -2009,6 +2024,8 @@
     p.querySelector('[data-pref="sortOn"]').checked = !!P.sortOn;
     p.querySelector('[data-pref="doneBottom"]').checked = P.doneMode === 'bottom';
     p.querySelector('[data-pref="showAll"]').checked = !!P.showAll;
+    const sbs = p.querySelector('[data-pref="siteByStatus"]');
+    if (sbs) sbs.checked = !!P.siteByStatus;
     const nsel = p.querySelector('select[data-node]');
     if (nsel) nsel.value = getNodeOv();
     const bsel = p.querySelector('[data-pref2="bgReloadMin"]');
@@ -2056,7 +2073,7 @@
         let det;
         if (P.limitMode === 'cpt') det = 'modo <b>Solo CPT</b>';
         else if (P.limitMode === 'early') det = 'manda la hora más temprana';
-        else if (S.site && !S.site.col) det = '<b>⚠ no encontré la columna Trailer</b> · manda el CPT';
+        else if (S.site && !S.site.col && !P.siteByStatus) det = '<b>⚠ no encontré la columna Trailer</b> · manda el CPT';
         else det = `<b>${c.sdtOn}</b> con caja en sitio (manda SDT) · <b>${c.sdtWait}</b> sin caja (manda CPT)`;
         sc.innerHTML = c.sdt
           ? `⚠ <b>${c.sdt}</b> ${c.sdt === 1 ? 'unidad' : 'unidades'} con SDT ≠ CPT · ${det} · clic para ver`
@@ -2352,6 +2369,7 @@
         P.bgReloadMin = v.bgReloadMin || 0;
         if (v.stgMin !== undefined) P.stgMin = v.stgMin;
         if (v.limitMode && v.limitMode !== P.limitMode) { P.limitMode = v.limitMode; S.snapSig = ''; schedule(); }
+        if (v.siteByStatus !== undefined && v.siteByStatus !== P.siteByStatus) { P.siteByStatus = v.siteByStatus; S.snapSig = ''; schedule(); }
         P.stgAdd = v.stgAdd || {};
         P.stgDel = v.stgDel || {};
         resetDestCache();
