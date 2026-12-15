@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SSP OB · Prioridad CPT + Stages TLC1/QYY7
 // @namespace    https://trans-logistics.amazon.com/
-// @version      2.8
+// @version      3.0.1
 // @description  Ordena las cargas del Outbound Dock por CPT, las colorea por cercanía (rojo <1h, amarillo 1–3h, verde >3h, negro RLB1 sin carrier), alerta también las unidades del otro nodo (TLC1 ⇄ QYY7, multi-picking) y muestra los pallets en STG por destino. Incluye Bug Service.
 // @author       datonat (consulta GraphQL de Stages basada en "OB Stages Finder" de jrgmz)
 // @match        https://trans-logistics.amazon.com/ssp/dock/*
@@ -12,7 +12,11 @@
 // @grant        GM_addStyle
 // @grant        GM_setClipboard
 // @grant        GM_notification
+// @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
+// @connect      raw.githubusercontent.com
+// @updateURL    https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/SSP%20OB%20%C2%B7%20Prioridad%20CPT%20%2B%20Stages%20TLC1/SSP_OB_Prioridad_CPT_Stages.user.js
+// @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/SSP%20OB%20%C2%B7%20Prioridad%20CPT%20%2B%20Stages%20TLC1/SSP_OB_Prioridad_CPT_Stages.user.js
 // @run-at       document-start
 // ==/UserScript==
 
@@ -90,12 +94,36 @@
  *    Sin caja confirmada manda el CPT y la unidad muestra "SDT hh:mm · sin caja". Al llegar la caja cambia sola.
  *  - ⚙ Control → Límite de carga: "SDT solo con caja en sitio" (nuevo, predeterminado), "Siempre el más temprano", "Solo CPT".
  *  - Aviso si no se encuentra la columna Trailer o no se detecta ningún ✓; el reporte 🐞 muestra cómo viene esa celda.
+ *
+ * CAMBIOS v2.8.1
+ *  - Detección de caja en sitio más amplia: √ (raíz), ✓ ✔ ☑ ✅ 🗸, íconos por clase/imagen/SVG, marcas dibujadas con
+ *    CSS (::before / ::after / fondo) y clases en la propia celda.
+ *  - El aviso "No detecté ✓" solo sale si pasan 3 min sin ningún ✓ (antes salía a los pocos segundos de cargar).
+ *  - Reporte 🐞: HTML completo de la celda Trailer, caracteres especiales encontrados (código Unicode) y lo que
+ *    dibuja el CSS, para afinar la detección.
+ *
+ * CAMBIOS v2.9
+ *  - 📋 Salidas: notas por VRID (razón del late depart). Botón "+ Nota" en cada salida, sugerencias con las notas
+ *    ya usadas y aviso de salidas tarde sin nota. Las notas se comparten entre pestañas.
+ *  - Exportar 📄 CSV (y la nota también va en Copiar y Excel).
+ *  - Salidas con SDT: se guarda el SDT y el límite de carga con que salió la unidad. Además del "a tiempo" oficial
+ *    (contra CPT), se muestra el retraso contra el límite de carga cuando mandaba el SDT.
+ *
+ * CAMBIOS v3.0
+ *  - Actualizaciones desde GitHub (datona44/Tamper-Monkis): Tampermonkey se actualiza solo con @updateURL.
+ *  - ⚙ Control → "Buscar actualizaciones": compara con la versión de GitHub y muestra qué cambió.
+ *  - Revisión automática cada 6 h (una sola pestaña): aviso en pantalla, marca ⬆ en Control y en la burbuja.
+ *  - Al actualizar, muestra "Actualizado a vX" con los cambios.
+ *
+ * CAMBIOS v3.0.1
+ *  - Archivo renombrado a SSP_OB_Prioridad_CPT_Stages.user.js: "Instalar actualización" abre el instalador de Tampermonkey.
+ *  - Avisos y mensajes abajo a la derecha, creciendo hacia arriba.
  */
 
 (function () {
   'use strict';
 
-  const VERSION = '2.8';
+  const VERSION = '3.0.1';
   const TAG = '[OB-PRIO]';
   const PATH = location.pathname;
   const PAGE = /\/ssp\/dock\/hrz\/ob/i.test(PATH) ? 'OB'
@@ -156,13 +184,17 @@
     DEP_GONE_MS: 45000,                // y al menos 45 s ausente
     DEP_EXACT_GAP_MS: 5 * 60000,       // si la última vez que se vio fue hace ≤5 min, la hora se toma como exacta
     DEP_WATCH_MAX_H: 3,                // vigilancia máxima: si no se ve en 3 h, se descarta sin contar
+    // ---------- Actualizaciones (GitHub) ----------
+    UPDATE_URL: 'https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/SSP%20OB%20%C2%B7%20Prioridad%20CPT%20%2B%20Stages%20TLC1/SSP_OB_Prioridad_CPT_Stages.user.js',
+    UPDATE_PAGE: 'https://github.com/datona44/Tamper-Monkis/blob/main/SSP%20OB%20%C2%B7%20Prioridad%20CPT%20%2B%20Stages%20TLC1/SSP_OB_Prioridad_CPT_Stages.user.js',
+    UPDATE_EVERY_H: 6,        // revisar automáticamente cada 6 h (entre todas las pestañas)
     BUG_MAX: 150,
     PANEL_W: 360,
   };
 
   const K = { token: 'obprio_csrf', stages: 'obprio_stages', bugs: 'obprio_bugs', prefs: 'obprio_prefs', alerts: 'obprio_alerts',
               snap: 'obprio_snap_', feed: 'obprio_feed', dep: 'obprio_dep',
-              dw: 'obprio_dw_', stgBo: 'obprio_stg_bo', stgLock: 'obprio_stg_lock' };
+              dw: 'obprio_dw_', notes: 'obprio_dep_notes', upd: 'obprio_upd', stgBo: 'obprio_stg_bo', stgLock: 'obprio_stg_lock' };
   const SEARCH_QUERY = 'query ($queryInput: [SearchTermInput!]!) { searchEntities(searchTerms: $queryInput) { searchTerm { nodeId searchId searchIdType resolvedIdType } summary { ... on ContainerSummary { containerLabel childrenCountDetails { childrenCount hasMoreChildren } } } } }';
 
   /* =====================================================================
@@ -239,6 +271,8 @@
     const t = document.createElement('div');
     t.className = 'obp-toast';
     t.textContent = msg;
+    const al = document.getElementById('obp-alerts');
+    if (al && al.children.length) t.style.bottom = (16 + al.getBoundingClientRect().height + 8) + 'px';
     document.body.appendChild(t);
     requestAnimationFrame(() => t.classList.add('on'));
     setTimeout(() => { t.classList.remove('on'); setTimeout(() => t.remove(), 300); }, 2800);
@@ -482,6 +516,12 @@
     L.push(`Página: ${PAGE} · ${location.pathname}${location.search}`);
     L.push(`Navegador: ${navigator.userAgent}`);
     try { L.push(`Tampermonkey: ${GM_info.version} · Script: ${GM_info.script.version}`); } catch (_) {}
+    try {
+      const us = updState();
+      L.push(`Actualizaciones: GitHub ${us.remote ? 'v' + us.remote : '-'} · revisado ${us.checked ? fmtHM(new Date(us.checked)) : 'nunca'}` +
+        `${us.err ? ' · error: ' + us.err : ''} · updateURL: ${(GM_info.script.updateURL || GM_info.scriptUpdateURL || '-') ? 'sí' : 'no'}` +
+        ` · GM_xmlhttpRequest: ${typeof GM_xmlhttpRequest === 'function' ? 'sí' : 'no'}`);
+    } catch (_) {}
     const tk = GM_getValue(K.token, null);
     L.push(`Token: ${tk && tk.token ? `capturado hace ${ageMin(tk.ts)} min${tk.invalid ? ' (RECHAZADO)' : ''}` : 'no capturado'} (el valor no se incluye)`);
     const st = GM_getValue(K.stages, null);
@@ -522,7 +562,8 @@
         const R = depSummary(shiftOf(Date.now()).key);
         L.push(`Salidas: registro ${P.depOn ? 'ON' : 'OFF'} · turno ${R ? shiftLabel(R.meta) : '-'} · ${R ? R.total : 0} salidas` +
           ` (${R ? R.ontime : 0} a tiempo, ${R ? R.late : 0} tarde, ${R ? R.noadt : 0} sin hora exacta, ${R ? R.inf : 0} detectadas) · turnos guardados: ${Object.keys(depDB()).length}` +
-          ` · tamaño ${JSON.stringify(depDB()).length} B`);
+          ` · tamaño ${JSON.stringify(depDB()).length} B` +
+          ` · notas: ${Object.keys(depNotes()).length}${R ? ` (${R.noNote} tarde sin nota)` : ''} · límite por SDT: ${R ? R.bySdt : 0}`);
       } catch (e) { L.push('Salidas: error ' + e.message); }
       L.push(`Peticiones de la página (${S.net.length}):`);
       S.net.slice(-15).forEach(r => L.push(`  ${r.c}× ${r.m} ${r.s} ${r.n >= 0 ? r.n + 'B' : '?'} ${r.u}`));
@@ -546,10 +587,10 @@
   }
 
   const TOAST_CSS = `
-    .obp-toast { position:fixed; left:50%; bottom:24px; transform:translate(-50%,20px); opacity:0; z-index:999999;
+    .obp-toast { position:fixed; right:16px; bottom:16px; transform:translateY(20px); opacity:0; z-index:999999; max-width:420px;
       background:#131a22; color:#fff; padding:9px 18px; border-radius:10px; font:600 12.5px 'Segoe UI',Roboto,Arial,sans-serif;
       box-shadow:0 6px 20px rgba(0,0,0,.25); transition:all .25s ease; pointer-events:none; }
-    .obp-toast.on { transform:translate(-50%,0); opacity:1; }
+    .obp-toast.on { transform:translateY(0); opacity:1; }
   `;
 
   /* =====================================================================
@@ -657,7 +698,7 @@
    * ===================================================================== */
   const CLS = ['sspcpt-over', 'sspcpt-red', 'sspcpt-yellow', 'sspcpt-green', 'sspcpt-rlb', 'sspcpt-done', 'sspcpt-sdt'];
   const DEF_PREFS = { sortOn: true, doneMode: 'bottom', min: false, pos: null, tab: 'ctl', showAll: true, bgReloadMin: 0, depOn: true, depShift: null, stgMin: CONFIG.STAGES_DEFAULT_MIN,
-                      stgSort: 'dest', stgOnlyLoads: false, stgAdd: {}, stgDel: {}, limitMode: 'site', limitVer: 2 };
+                      stgSort: 'dest', stgOnlyLoads: false, stgAdd: {}, stgDel: {}, limitMode: 'site', limitVer: 2, depOnlyLate: true };
   const DEF_ALERTS = { on: true, sound: true, desk: true, title: true, over: true, red: true, rlb: true,
                        stgErr: true, cross: true, overRepeatMin: 10, rlbMin: 180 };
   const P = Object.assign({}, DEF_PREFS, GM_getValue(K.prefs, {}) || {});
@@ -684,7 +725,7 @@
               })(),
               node: null, nodeSrc: '', remote: null, multi: 0, localVrids: new Set(), lastUnits: null,
               snapSig: '', snapAt: 0, lastFeedT: 0, net: [], depSeen: new Map(),
-              stgQ: '', stgHtml: '', nodeOk: false, netNode: null, prevTotal: 0, dwLast: new Map(), dwWarn: 0,
+              stgQ: '', stgHtml: '', noteEdit: null, nodeOk: false, netNode: null, prevTotal: 0, dwLast: new Map(), dwWarn: 0,
               reloadAt: Date.now(), hiddenSince: document.hidden ? Date.now() : 0 };
 
   // Firefox copia sessionStorage al duplicar una pestaña → dos pestañas con el mismo id. Se detecta y se cambia.
@@ -718,22 +759,59 @@
   // Límite de carga = CPT, salvo que el SDT sea distinto y más temprano (modo 'early').
   // ¿La caja está en el sitio? SSP lo marca con ✓ junto al número de caja (columna Trailer).
   // true = ✓ detectado · false = sin ✓ · null = no hay columna Trailer
-  const ONSITE_TXT = /[✓✔☑]/;
-  const ONSITE_ATTR = /check|arriv|on ?-?site|in ?-?yard|checked.?in|en sitio|lleg|present/i;
-  const ONSITE_NOT = /uncheck|not.?arriv|no.?lleg|pending|pendiente|missing|times|remove/i;
+  // Marcas posibles: ✓ ✔ ☑ ✅ 🗸 🗹 y √ (raíz cuadrada, la usan algunas páginas antiguas como "palomita")
+  const ONSITE_TXT = /[\u2713\u2714\u2611\u2705\u221A\u{1F5F8}\u{1F5F9}]/u;
+  const ONSITE_ATTR = /check|arriv|on ?-?site|in ?-?yard|checked.?in|en sitio|lleg|present|glyphicon-ok\b|icon-ok\b|\btick\b|\bok\b|success/i;
+  const ONSITE_NOT = /uncheck|not.?arriv|no.?lleg|pending|pendiente|missing|times|remove|cross|close|warn|error|danger|fail/i;
+  const SKIP_OWN = '.sspcpt-badge, .sspcpt-stg';
+
+  function attrText(e) {
+    const out = [];
+    try { for (const a of e.attributes || []) if (a.name !== 'style' && a.name !== 'data-agent-id') out.push(a.value); } catch (_) {}
+    if (e.tagName && /^(svg|use|title)$/i.test(e.tagName)) out.push(e.textContent || '');
+    return out.join(' ');
+  }
+
+  function cssMark(e) {   // marcas dibujadas con CSS (solo existen en el elemento real, no en una copia)
+    try {
+      const out = [];
+      for (const ps of ['::before', '::after']) {
+        const v = getComputedStyle(e, ps).content;
+        if (v && v !== 'none' && v !== 'normal' && v !== '""') out.push(v);
+      }
+      const bg = getComputedStyle(e).backgroundImage;
+      if (bg && bg !== 'none') out.push(bg);
+      return out.join(' ');
+    } catch (_) { return ''; }
+  }
+
+  // true = caja en sitio · false = sin marca · null = no hay columna Trailer
   function trailerOnSite(cell) {
     if (!cell) return null;
     const k = cell.cloneNode(true);
-    k.querySelectorAll('.sspcpt-badge, .sspcpt-stg').forEach(e => e.remove());
+    k.querySelectorAll(SKIP_OWN).forEach(e => e.remove());
     if (ONSITE_TXT.test(k.textContent || '')) return true;
-    for (const e of k.querySelectorAll('*')) {
-      const cls = typeof e.className === 'string' ? e.className : (e.getAttribute && e.getAttribute('class')) || '';
-      const attr = [cls, e.getAttribute('title'), e.getAttribute('alt'), e.getAttribute('aria-label'),
-                    e.getAttribute('data-original-title'), e.getAttribute('data-icon')].filter(Boolean).join(' ');
-      if (!attr || ONSITE_NOT.test(attr)) continue;
-      if (/glyphicon-ok\b|fa-check\b|icon-ok\b|\btick\b/i.test(attr) || ONSITE_ATTR.test(attr)) return true;
+    const els = [cell].concat([...cell.querySelectorAll('*')].filter(e => !e.closest(SKIP_OWN)));
+    for (const e of els) {
+      const at = attrText(e);
+      if (at && !ONSITE_NOT.test(at) && (ONSITE_ATTR.test(at) || ONSITE_TXT.test(at))) return true;
+      const cm = cssMark(e);
+      if (cm && !ONSITE_NOT.test(cm) && (ONSITE_TXT.test(cm) || /\\2713|\\2714|\\221a|\\e013|\\f00c|check|tick/i.test(cm))) return true;
     }
     return false;
+  }
+
+  // Diagnóstico para el reporte 🐞
+  function trailerDiag(cell) {
+    const k = cell.cloneNode(true);
+    k.querySelectorAll(SKIP_OWN).forEach(e => e.remove());
+    const chars = [...new Set([...(k.textContent || '')].filter(ch => ch.codePointAt(0) > 127))]
+      .map(ch => `${ch} U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`);
+    const css = [cell].concat([...cell.querySelectorAll('*')].filter(e => !e.closest(SKIP_OWN)))
+      .map(e => { const m = cssMark(e); return m ? `${(e.tagName || '').toLowerCase()}.${String(e.className || '').trim().replace(/\s+/g, '.')}→${m}` : ''; })
+      .filter(Boolean);
+    return `HTML: ${k.outerHTML.replace(/\s+/g, ' ').trim().slice(0, 400)}` +
+      ` | caracteres: ${chars.join(', ') || 'ninguno'} | CSS: ${css.join(' ; ').slice(0, 200) || 'nada'}`;
   }
 
   // Límite de carga. Modo 'site': SDT solo si es más temprano Y la caja está en el sitio.
@@ -992,6 +1070,7 @@
             const adt = adtTxt ? parseCPT(adtTxt, now) : null;
             const car = idx.carrier >= 0 ? rawText(c[idx.carrier]).slice(0, 30) : '';
             const row = { v: vrid, n: S.node || '', d: dkey, rlb, car, cpt: cpt ? cpt.getTime() : null,
+                          sdt: sdt ? sdt.getTime() : null, lim: lim.t ? lim.t.getTime() : null, ls: lim.src || '',
                           adt: adt ? adt.getTime() : null, seen: now.getTime() };
             if (CONFIG.DEPARTED_REGEX.test(stTxt)) deps.push(row);                    // si SSP llegara a mostrarlas
             else if (!done) seenRows.set(vrid, Object.assign({ st: stTxt.replace(/\s*since\b.*$/i, '').slice(0, 30) }, row));
@@ -1043,9 +1122,13 @@
       S.miss.car = idx.carrier < 0 ? (S.miss.car || 0) + 1 : 0;
       S.miss.node = !S.nodeOk ? (S.miss.node || 0) + 1 : 0;
       S.miss.trl = P.limitMode === 'site' && idx.trailer < 0 ? (S.miss.trl || 0) + 1 : 0;
-      S.miss.chk = P.limitMode === 'site' && idx.trailer >= 0 && siteRows >= 5 && !siteYes ? (S.miss.chk || 0) + 1 : 0;
+      const noChk = P.limitMode === 'site' && idx.trailer >= 0 && siteRows >= 5 && !siteYes;
+      if (!noChk) S.chkSince = 0; else if (!S.chkSince) S.chkSince = Date.now();
+      const chkWarn = noChk && Date.now() - S.chkSince > 3 * 60000 && !S.chkWarned;
+      if (chkWarn) S.chkWarned = true;
+      if (!noChk) S.chkWarned = false;
       if (S.miss.trl === 3) BUG.warn('limit', 'Sin columna Trailer: no se puede confirmar la caja en sitio, manda el CPT');
-      if (S.miss.chk === 3) BUG.warn('limit', `No detecté el ✓ en ninguna de ${siteRows} cajas: mándame el reporte 🐞 para ajustar la detección`);
+      if (chkWarn) BUG.warn('limit', `En 3 min no detecté ✓ en ninguna de ${siteRows} cajas. Si alguna sí está en el sitio, mándame el reporte 🐞 (pestaña 🐞 Log → 📋 Copiar reporte)`);
       S.site = { col: idx.trailer >= 0, rows: siteRows, yes: siteYes };
       if (P.depOn && S.miss.adt === 3) BUG.warn('dep', 'Sin columna ADT: la hora de salida se toma de cuando la unidad deja de verse');
       if (S.miss.car === 3) BUG.warn('ob:findTable', 'Sin columna Carrier: RLB1 se detecta por texto de la fila');
@@ -1119,16 +1202,18 @@
     }).filter(Boolean);
     if (diffs.length) out.push(`  SDT ≠ CPT (${diffs.length}): ${diffs.slice(0, 5).join(' · ')}${diffs.length > 5 ? ' …' : ''}`);
     if (f.idx.trailer >= 0) {
-      const html = cell => {
-        const k = cell.cloneNode(true);
-        k.querySelectorAll('.sspcpt-badge, .sspcpt-stg').forEach(e => e.remove());
-        return k.innerHTML.replace(/\s+/g, ' ').trim().slice(0, 220);
-      };
       const withT = mains.map(r => r.cells[f.idx.trailer]).filter(cl => cl && rawText(cl));
       const yes = withT.find(cl => trailerOnSite(cl) === true);
       const no = withT.find(cl => trailerOnSite(cl) === false);
-      out.push(`  Celda Trailer con ✓: ${yes ? html(yes) : '(ninguna)'}`);
-      out.push(`  Celda Trailer sin ✓: ${no ? html(no) : '(ninguna)'}`);
+      out.push(`  Cajas con ✓ detectado: ${withT.filter(cl => trailerOnSite(cl) === true).length} de ${withT.length}`);
+      out.push(`  Celda Trailer con ✓: ${yes ? trailerDiag(yes) : '(ninguna)'}`);
+      out.push(`  Celda Trailer sin ✓: ${no ? trailerDiag(no) : '(ninguna)'}`);
+      // Celdas de unidades con SDT ≠ CPT (las que importan para esta regla)
+      mains.filter(r => {
+        const cp = parseCPT(rawText(r.cells[f.idx.cpt]), now);
+        const sd = f.idx.sdt >= 0 ? parseCPT(rawText(r.cells[f.idx.sdt]), now) : null;
+        return loadLimit(cp, sd, null).diff;
+      }).slice(0, 2).forEach(r => out.push(`  SDT≠CPT ${f.idx.vrid >= 0 ? rawText(r.cells[f.idx.vrid]) : '?'} → ${trailerDiag(r.cells[f.idx.trailer])}`));
     }
     out.push(`Preferencias: ${JSON.stringify(P)}`);
     return out;
@@ -1143,6 +1228,7 @@
     rlb:  { icon: '⚫', beeps: [[440, 0.28]] },
     sum:  { icon: '🔔', beeps: [[880, 0.12], [1046, 0.12]] },
     sys:  { icon: '⚠️', beeps: [[520, 0.2]] },
+    upd:  { icon: '⬆️', beeps: [[660, 0.12], [880, 0.12], [1046, 0.16]] },
   };
   const alertLog = () => { const o = GM_getValue(K.alerts, {}); return o && typeof o === 'object' ? o : {}; };
   const snoozed = () => !!P.snoozeUntil && Date.now() < P.snoozeUntil;
@@ -1286,7 +1372,7 @@
       catch (e) { BUG.error('alert:feed', e); }
     }
     if (snoozed()) return;
-    const top = ['over', 'red', 'rlb', 'sys'].find(t => all.some(a => a.type === t)) || 'sum';
+    const top = ['over', 'red', 'rlb', 'sys', 'upd'].find(t => all.some(a => a.type === t)) || 'sum';
     if (sound) beep(top);
     if (!feed && P.alerts.desk && list.length) {
       const a = list[0];
@@ -1393,11 +1479,11 @@
   }
 
   const ALERT_CSS = `
-    #obp-alerts { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:100000; width:450px; max-width:92vw;
-      display:flex; flex-direction:column; gap:6px; font:12px/1.35 'Segoe UI',Roboto,Arial,sans-serif; pointer-events:none; }
+    #obp-alerts { position:fixed; right:16px; bottom:16px; z-index:100000; width:420px; max-width:92vw; max-height:70vh;
+      display:flex; flex-direction:column-reverse; gap:6px; font:12px/1.35 'Segoe UI',Roboto,Arial,sans-serif; pointer-events:none; }
     .obp-al { pointer-events:auto; display:flex; align-items:center; gap:10px; background:#fff; color:#1e293b; border-radius:10px;
       padding:9px 10px; border-left:6px solid #64748b; box-shadow:0 10px 28px rgba(15,23,42,.28); animation:obpIn .25s ease; }
-    @keyframes obpIn { from { transform:translateY(-12px); opacity:0; } }
+    @keyframes obpIn { from { transform:translateY(12px); opacity:0; } }
     .obp-al.t-over { border-left-color:#7f0000; background:#fff1f1; }
     .obp-al.t-red { border-left-color:#e53935; }
     .obp-al.t-rlb { border-left-color:#000; }
@@ -1581,7 +1667,7 @@
   ];
 
   function buildPanel() {
-    GM_addStyle(OB_CSS + ALERT_CSS + CROSS_CSS + DEP_CSS + STG_CSS + SDT_CSS);
+    GM_addStyle(OB_CSS + ALERT_CSS + CROSS_CSS + DEP_CSS + STG_CSS + SDT_CSS + UPD_CSS);
     const p = document.createElement('div');
     p.id = 'obp-panel';
     p.innerHTML = `
@@ -1635,6 +1721,7 @@
             <button class="obp-btn pri" data-a="refresh">↻ Actualizar</button>
             <button class="obp-btn" data-a="tantei">Abrir Tantei</button>
           </div>
+          <div class="obp-updbox" id="obp-upd"></div>
           <div class="obp-info" id="obp-remote"></div>
           <div class="obp-info" id="obp-info"></div>
         </div>
@@ -1732,7 +1819,22 @@
         P.stgAdd = {}; P.stgDel = {}; savePrefs(); resetDestCache(); renderStgList(); S.stgHtml = ''; renderStages();
         toast('Lista de Stages restablecida');
       }
+      else if (a === 'updcheck') checkUpdates(true);
+      else if (a === 'updinstall') installUpdate();
+      else if (a === 'updpage') window.open(CONFIG.UPDATE_PAGE, '_blank');
       else if (a === 'depcopy') depCopy();
+      else if (a === 'depcsv') depCsv();
+      else if (a === 'deplateonly') { P.depOnlyLate = true; savePrefs(); renderDeparted(); }
+      else if (a === 'noteedit') { S.noteEdit = el.dataset.v; renderDeparted(); }
+      else if (a === 'notecancel') { S.noteEdit = null; renderDeparted(); }
+      else if (a === 'notesave') {
+        const inp = p.querySelector('#obp-noteinp');
+        const v = el.dataset.v;
+        setNote(v, inp ? inp.value : '');
+        S.noteEdit = null;
+        renderDeparted();
+        toast(inp && inp.value.trim() ? `📝 Nota guardada en ${v}` : `Nota borrada en ${v}`);
+      }
       else if (a === 'depxls') depExcel();
       else if (a === 'bell') { P.tab = 'al'; savePrefs(); applyPanelPrefs(); }
       else if (a === 'aljump') jumpToId(el.dataset.id);
@@ -1774,6 +1876,7 @@
       if (ss) { P.stgSort = ss.value; savePrefs(); S.stgHtml = ''; renderStages(); return; }
       const ds = e.target.closest('select[data-depsel]');
       if (ds) {
+        S.noteEdit = null;
         P.depShift = ds.value === depShiftKeys()[0] ? null : ds.value;
         savePrefs();
         renderDeparted();
@@ -1805,12 +1908,19 @@
       else P[k] = inp.checked;
       if (k === 'showAll') S.lenTried = {};
       savePrefs();
+      if (k === 'depOnlyLate') { renderDeparted(); return; }
       applyOB();
     }));
 
     const q = p.querySelector('#obp-stgq');
     q.addEventListener('input', guard('stg:search', () => { S.stgQ = q.value; S.stgHtml = ''; renderStages(); }));
     p.querySelector('#obp-stgnew').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); stgAdd(); } });
+    p.addEventListener('keydown', guard('dep:noteKey', e => {
+      if (!e.target || e.target.id !== 'obp-noteinp') return;
+      if (e.key === 'Enter') { e.preventDefault(); const b = p.querySelector('[data-a="notesave"]'); if (b) b.click(); }
+      else if (e.key === 'Escape') { e.preventDefault(); S.noteEdit = null; renderDeparted(); }
+      e.stopPropagation();   // que las teclas no lleguen a SSP mientras escribes
+    }));
     makeDraggable(p);
     document.addEventListener('keydown', e => {
       if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'p' || e.key === 'P' || e.code === 'KeyP')) {
@@ -1910,6 +2020,7 @@
     const olc = p.querySelector('[data-pref="stgOnlyLoads"]');
     if (olc) olc.checked = !!P.stgOnlyLoads;
     renderStgList();
+    renderUpdate();
     const ssel = p.querySelector('[data-pref2="stgMin"]');
     if (ssel) ssel.value = String(P.stgMin);
     p.querySelectorAll('[data-apref]').forEach(el => {
@@ -2220,6 +2331,7 @@
     if (typeof GM_addValueChangeListener === 'function') {
       GM_addValueChangeListener(K.stages, () => schedule());
       GM_addValueChangeListener(K.dep, (name, oldV, v, remote) => { if (remote) renderDeparted(); });
+      GM_addValueChangeListener(K.notes, (name, oldV, v, remote) => { if (remote) renderDeparted(); });
       // Cargas publicadas por la pestaña del otro nodo
       CONFIG.SITES.forEach(n => GM_addValueChangeListener(snapKey(n), (name, oldV, v, remote) => {
         if (remote && v && v.tab !== S.tabId && v.node !== S.node) schedule();
@@ -2257,6 +2369,13 @@
     applyOB();
     tick();
     BUG.info('ob', `Script v${VERSION} iniciado`);
+    updWelcome();
+    renderUpdate();
+    setTimeout(guard('upd:first', () => checkUpdates(false)), 15000);       // primera revisión 15 s después de cargar
+    setInterval(guard('upd:tick', () => checkUpdates(false)), 30 * 60000);  // revisa cada 30 min si ya tocan las 6 h
+    if (typeof GM_addValueChangeListener === 'function') {
+      GM_addValueChangeListener(K.upd, (name, oldV, v, remote) => { if (remote) renderUpdate(); });
+    }
   }
 
 
@@ -2304,6 +2423,12 @@
         car: u.car || (prev && prev.car) || '',
         rlb: u.rlb && (!prev || prev.rlb) ? 1 : 0,           // RLB1 solo si ningún nodo tiene carrier
         cpt: (prev && prev.cpt) || u.cpt,
+        sdt: (prev && prev.sdt) || u.sdt || null,
+        // Límite de carga con que salió: el más temprano de los nodos (multi-picking)
+        ...(() => {
+          const ls = [[u.lim, u.ls], [prev && prev.lim, prev && prev.ls]].filter(x => x[0]).sort((a, b) => a[0] - b[0]);
+          return ls.length ? { lim: ls[0][0], ls: ls[0][1] || 'CPT' } : { lim: null, ls: '' };
+        })(),
         adt: adts.length ? Math.max(...adts) : null,          // si los ADT difieren, cuenta la última salida del sitio
         seen: prev ? Math.min(prev.seen, u.seen) : u.seen,
         inf: u.inf && (!prev || prev.inf) ? 1 : 0,                       // 1 = detectada al desaparecer de la tabla
@@ -2337,8 +2462,9 @@
       const w = W[v];
       if (elig) {
         S.dwLast.set(v, now);
-        if (!w || w.st !== u.st || w.adt !== u.adt || w.miss || now - w.last > 120000) {
-          W[v] = { st: u.st, d: u.d, car: u.car, rlb: u.rlb ? 1 : 0, cpt: u.cpt, adt: u.adt, last: now, miss: 0, first: 0 };
+        if (!w || w.st !== u.st || w.adt !== u.adt || w.lim !== u.lim || w.miss || now - w.last > 120000) {
+          W[v] = { st: u.st, d: u.d, car: u.car, rlb: u.rlb ? 1 : 0, cpt: u.cpt, sdt: u.sdt, lim: u.lim, ls: u.ls,
+                   adt: u.adt, last: now, miss: 0, first: 0 };
           changed = true;
         }
       } else if (w) { delete W[v]; S.dwLast.delete(v); changed = true; }   // regresó a Scheduled / Ready: dejar de vigilar
@@ -2366,7 +2492,7 @@
         const stillOther = S.remote && S.remote.units && S.remote.units.some(x => x.vrid === v && !x.done);
         if (stillOther) continue;
         if (w.miss >= CONFIG.DEP_GONE_READS && now - w.first >= CONFIG.DEP_GONE_MS) {
-          out.push({ v, n: S.node, d: w.d, rlb: !!w.rlb, car: w.car, cpt: w.cpt,
+          out.push({ v, n: S.node, d: w.d, rlb: !!w.rlb, car: w.car, cpt: w.cpt, sdt: w.sdt || null, lim: w.lim || null, ls: w.ls || '',
                      adt: w.adt || last, up: w.adt ? null : now, inf: w.adt ? 0 : 1, seen: last });
           delete W[v];
           S.dwLast.delete(v);
@@ -2380,26 +2506,55 @@
     }
   }
 
+  /* ---------- Notas por VRID (razón de late depart) ---------- */
+  const depNotes = () => { const o = GM_getValue(K.notes, {}); return o && typeof o === 'object' ? o : {}; };
+  function setNote(v, text) {
+    const N = depNotes();
+    const t = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (t) N[v] = { t, at: Date.now() }; else delete N[v];
+    const limit = Date.now() - (CONFIG.DEP_KEEP_H + 24) * 3600000;
+    for (const k of Object.keys(N)) if (!N[k] || N[k].at < limit) delete N[k];
+    GM_setValue(K.notes, N);
+    BUG.info('dep:note', t ? `Nota en ${v}: ${t}` : `Nota borrada en ${v}`);
+  }
+  function noteSuggestions() {   // notas ya usadas, la más reciente primero
+    const seen = new Set();
+    return Object.values(depNotes()).sort((a, b) => b.at - a.at).map(n => n.t)
+      .filter(t => { const k = t.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 15);
+  }
+
   function depSummary(key) {
     const db = depDB();
     const cur = shiftOf(Date.now());
     const meta = db[key] || (key === cur.key ? cur : null);
     if (!meta) return null;
     const tol = CONFIG.DEP_TOLERANCE_MIN * 60000;
+    const notes = depNotes();
+    const lateVs = (u, ref) => {                                        // null = no se puede saber
+      if (!u.adt || !ref) return null;
+      const lim = ref + tol;
+      if (!u.inf || !u.up || u.up - u.adt <= CONFIG.DEP_EXACT_GAP_MS) return u.adt > lim;
+      if (u.adt > lim) return true;        // seguía en la tabla después del límite
+      if (u.up <= lim) return false;       // ya no estaba antes del límite
+      return null;
+    };
     const units = Object.entries((db[key] && db[key].units) || {}).map(([v, u]) => {
       const t = u.adt || u.seen;
-      let late = null;                                                  // null = no se puede saber
-      if (u.adt && u.cpt) {
-        const lim = u.cpt + tol;
-        if (!u.inf || !u.up || u.up - u.adt <= CONFIG.DEP_EXACT_GAP_MS) late = u.adt > lim;
-        else if (u.adt > lim) late = true;       // seguía en la tabla después del CPT
-        else if (u.up <= lim) late = false;      // ya no estaba antes del CPT
-      }
-      return Object.assign({ v, t, late, lateMin: u.adt && u.cpt ? Math.round((u.adt - u.cpt) / 60000) : null }, u);
+      const late = lateVs(u, u.cpt);
+      const bySdt = u.ls === 'SDT' && !!u.lim && !!u.cpt && Math.abs(u.lim - u.cpt) > CONFIG.SDT_DIFF_MIN * 60000;
+      const lateL = bySdt ? lateVs(u, u.lim) : late;
+      return Object.assign({ v, t, late, bySdt, lateL,
+        lateMin: u.adt && u.cpt ? Math.round((u.adt - u.cpt) / 60000) : null,
+        lateLMin: u.adt && (bySdt ? u.lim : u.cpt) ? Math.round((u.adt - (bySdt ? u.lim : u.cpt)) / 60000) : null,
+        note: notes[v] ? notes[v].t : '', noteAt: notes[v] ? notes[v].at : null }, u);
     }).sort((a, b) => a.t - b.t);
     const R = { meta, cur: key === cur.key, units, total: units.length,
                 ontime: units.filter(u => u.late === false).length, late: units.filter(u => u.late === true).length,
-                noadt: units.filter(u => u.late === null).length, inf: units.filter(u => u.inf).length, multi: units.filter(u => (u.n || '').includes('+')).length };
+                noadt: units.filter(u => u.late === null).length, inf: units.filter(u => u.inf).length, multi: units.filter(u => (u.n || '').includes('+')).length,
+                bySdt: units.filter(u => u.bySdt).length, lateSdt: units.filter(u => u.bySdt && u.lateL === true).length,
+                anyLate: units.filter(u => u.late === true || u.lateL === true).length,
+                noNote: units.filter(u => (u.late === true || u.lateL === true) && !u.note).length,
+                notes: units.filter(u => u.note).length };
     const evals = R.ontime + R.late;
     R.pct = evals ? Math.round(R.ontime / evals * 100) : null;
     const dm = {};
@@ -2432,10 +2587,16 @@
 
   const lateTxt = u => (u.late === true ? `Tarde +${fmtDiff(u.lateMin)}` : u.late === false ? 'A tiempo' : 'Sin hora exacta') +
     (u.inf ? ' · detectada' : '');
+  const lateLTxt = u => (!u.bySdt ? 'Igual que CPT'
+    : u.lateL === true ? `Tarde vs SDT +${fmtDiff(u.lateLMin)}` : u.lateL === false ? 'A tiempo vs SDT' : 'Sin hora exacta');
+  const dt = ts => (ts ? `${fmtDate(new Date(ts))} ${fmtHM(new Date(ts))}` : '');
+  const depAdtTxt = u => (u.adt ? `${u.inf ? '≈ ' : ''}${dt(u.adt)}` +
+    (u.inf && u.up && u.up - u.adt > CONFIG.DEP_EXACT_GAP_MS ? ` a ${fmtHM(new Date(u.up))}` : '') : `(visto ${fmtHM(new Date(u.seen))})`);
 
   function renderDeparted() {
     const box = S.panel && S.panel.querySelector('#obp-depbox');
     if (!box || P.tab !== 'dep' || P.min) return;
+    if (S.noteEdit && box.contains(document.activeElement)) return;   // no re-dibujar mientras escribes una nota
     const keys = depShiftKeys();
     const sel = depSelKey();
     const db = depDB();
@@ -2461,7 +2622,10 @@
         <div class="${R.pct === null ? '' : R.pct >= 95 ? 'ok' : R.pct >= 85 ? 'mid' : 'bad'}"><b>${R.pct === null ? '–' : R.pct + '%'}</b><span>% a tiempo</span></div>
       </div>
       <div class="obp-sub">${R.cur ? `Turno en curso · quedan ${fmtDiff(left)}` : 'Turno cerrado'} · a tiempo = ADT contra CPT` +
-      `${R.inf ? ` · ${R.inf} detectadas al salir de la tabla` : ''}${R.noadt ? ` · ${R.noadt} sin hora exacta (no cuentan en %)` : ''}${R.multi ? ` · ${R.multi} multi-picking` : ''}</div>`;
+      `${R.inf ? ` · ${R.inf} detectadas al salir de la tabla` : ''}${R.noadt ? ` · ${R.noadt} sin hora exacta (no cuentan en %)` : ''}${R.multi ? ` · ${R.multi} multi-picking` : ''}</div>` +
+      (R.bySdt ? `<div class="obp-sdtnote">⏱ ${R.bySdt} ${R.bySdt === 1 ? 'salió' : 'salieron'} con límite por SDT · ` +
+        `<b>${R.lateSdt}</b> tarde contra el SDT (no cambia el % oficial)</div>` : '') +
+      (R.noNote ? `<div class="obp-nonote" data-a="deplateonly">📝 <b>${R.noNote}</b> ${R.noNote === 1 ? 'salida tarde sin nota' : 'salidas tarde sin nota'} · clic para verlas</div>` : '');
     const maxH = Math.max(1, ...R.byHour.map(h => h.n));
     html += `<div class="obp-h">Salidas por hora</div><table class="obp-st obp-dh"><tr><th>Hora</th><th>Salidas</th><th>Tarde</th><th></th></tr>` +
       R.byHour.map(h => `<tr${h.n ? '' : ' class="e"'}><td>${h.h}</td><td>${h.n}</td><td class="${h.late ? 'lt' : ''}">${h.late}</td>` +
@@ -2470,24 +2634,73 @@
     html += `<div class="obp-h">Salidas por destino</div><table class="obp-st"><tr><th>Destino</th><th>Salidas</th><th>A tiempo</th><th>Tarde</th></tr>` +
       R.byDest.map(x => `<tr><td><b>${esc(x.d)}</b></td><td>${x.n}</td><td>${x.ok}</td><td class="${x.late ? 'lt' : ''}">${x.late}</td></tr>`).join('') +
       '</table>';
-    const lastLate = R.units.filter(u => u.late === true).slice(-5).reverse();
-    if (lastLate.length) {
-      html += `<div class="obp-h">Últimas salidas tarde</div><div class="obp-rl">` +
-        lastLate.map(u => `<div><span class="obp-pill u-red">+${fmtDiff(u.lateMin)}</span> ${esc(u.v)} · ${esc(u.d)} · ADT ${fmtHM(new Date(u.adt))} · CPT ${fmtHM(new Date(u.cpt))}</div>`).join('') + '</div>';
-    }
-    html += `<div class="obp-row"><button class="obp-btn pri" data-a="depcopy">📋 Copiar</button><button class="obp-btn" data-a="depxls">📊 Excel</button></div>`;
+    // Detalle con notas
+    const list = R.units.filter(u => !P.depOnlyLate || u.late === true || u.lateL === true).slice().reverse();
+    html += `<div class="obp-h obp-hrow"><span>Detalle de salidas y notas</span>` +
+      `<label class="obp-sw sm"><input type="checkbox" data-pref="depOnlyLate"${P.depOnlyLate ? ' checked' : ''}><i></i>Solo tarde</label></div>`;
+    html += `<datalist id="obp-notesug">${noteSuggestions().map(t => `<option value="${esc(t)}">`).join('')}</datalist>`;
+    html += '<div class="obp-dlist">' + (list.length ? list.map(u => {
+      const pill = u.late === true ? `<span class="obp-pill u-red">+${fmtDiff(u.lateMin)}</span>`
+        : u.lateL === true ? `<span class="obp-pill u-sdt" title="A tiempo contra el CPT, tarde contra el SDT">SDT +${fmtDiff(u.lateLMin)}</span>`
+        : u.late === false ? '<span class="obp-pill u-green">A tiempo</span>' : '<span class="obp-pill">¿?</span>';
+      const times = `ADT ${u.adt ? (u.inf ? '≈' : '') + fmtHM(new Date(u.adt)) : '-'} · CPT ${u.cpt ? fmtHM(new Date(u.cpt)) : '-'}` +
+        (u.bySdt ? ` · <b class="sdt">SDT ${fmtHM(new Date(u.lim))}</b>` : '');
+      const needs = (u.late === true || u.lateL === true) && !u.note;
+      let l2;
+      if (S.noteEdit === u.v) {
+        l2 = `<div class="obp-nedit"><input id="obp-noteinp" list="obp-notesug" maxlength="200" placeholder="Razón del late depart…" value="${esc(u.note)}">` +
+          `<button class="obp-btn pri" data-a="notesave" data-v="${esc(u.v)}">Guardar</button>` +
+          `<button class="obp-btn" data-a="notecancel">✕</button></div>`;
+      } else if (u.note) {
+        l2 = `<div class="obp-ntxt" data-a="noteedit" data-v="${esc(u.v)}" title="Clic para editar">📝 ${esc(u.note)}</div>`;
+      } else {
+        l2 = `<button class="obp-nbtn${needs ? ' need' : ''}" data-a="noteedit" data-v="${esc(u.v)}">+ Nota</button>`;
+      }
+      return `<div class="obp-dr${needs ? ' need' : ''}"><div class="l1">${pill} <b>${esc(u.v)}</b> · ${esc(u.d || '?')}` +
+        `${(u.n || '').includes('+') ? ' <span class="obp-mtag">⇄</span>' : ''}<span class="tm">${times}</span></div>${l2}</div>`;
+    }).join('') : `<div class="obp-sub" style="padding:8px">${P.depOnlyLate ? 'Sin salidas tarde en este turno ✅' : 'Sin salidas'}</div>`) + '</div>';
+    html += `<div class="obp-row"><button class="obp-btn pri" data-a="depcopy">📋 Copiar</button>` +
+      `<button class="obp-btn" data-a="depcsv">📄 CSV</button><button class="obp-btn" data-a="depxls">📊 Excel</button></div>`;
+    const sc = box.querySelector('.obp-dlist');
+    const top = sc ? sc.scrollTop : 0;
     box.innerHTML = html;
+    const sc2 = box.querySelector('.obp-dlist');
+    if (sc2) sc2.scrollTop = top;
+    const inp = box.querySelector('#obp-noteinp');
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
   }
 
   function depRows(R) {
     return R.units.map(u => [u.v, u.n || '', u.d || '', u.car || '', u.rlb ? 'Sí' : '',
-      u.cpt ? `${fmtDate(new Date(u.cpt))} ${fmtHM(new Date(u.cpt))}` : '',
-      u.adt ? `${u.inf ? '≈ ' : ''}${fmtDate(new Date(u.adt))} ${fmtHM(new Date(u.adt))}` +
-              (u.inf && u.up && u.up - u.adt > CONFIG.DEP_EXACT_GAP_MS ? ` a ${fmtHM(new Date(u.up))}` : '')
-            : `(visto ${fmtHM(new Date(u.seen))})`,
-      lateTxt(u)]);
+      dt(u.cpt), dt(u.sdt), u.lim ? `${u.ls || 'CPT'} ${dt(u.lim)}` : '', depAdtTxt(u),
+      lateTxt(u), lateLTxt(u), u.note || '']);
   }
-  const DEP_COLS = ['VRID', 'Nodo', 'Destino', 'Carrier', 'RLB1', 'CPT', 'ADT', 'Estado'];
+  const DEP_COLS = ['VRID', 'Nodo', 'Destino', 'Carrier', 'RLB1', 'CPT', 'SDT', 'Límite de carga', 'ADT',
+                    'Estado (vs CPT)', 'Estado vs límite', 'Nota'];
+
+  function depCsv() {
+    const R = depSummary(depSelKey());
+    if (!R || !R.total) { toast('No hay salidas en este turno'); return; }
+    const q = v => { const t = String(v == null ? '' : v); return /[",\n\r]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+    const head = ['Turno', 'VRID', 'Nodo', 'Destino', 'Carrier', 'RLB1', 'CPT', 'SDT', 'Límite de carga', 'Fuente del límite',
+                  'ADT', 'ADT aproximado', 'Estado (vs CPT)', 'Min vs CPT', 'Estado vs límite', 'Min vs límite', 'Nota', 'Nota registrada'];
+    const turno = shiftLabel(R.meta);
+    const rows = R.units.map(u => [turno, u.v, u.n || '', u.d || '', u.car || '', u.rlb ? 'Sí' : 'No',
+      dt(u.cpt), dt(u.sdt), dt(u.lim), u.ls || (u.cpt ? 'CPT' : ''),
+      u.adt ? dt(u.adt) : '', u.inf ? (u.up && u.up - u.adt > CONFIG.DEP_EXACT_GAP_MS ? `Sí (a más tardar ${fmtHM(new Date(u.up))})` : 'Sí') : 'No',
+      u.late === true ? 'Tarde' : u.late === false ? 'A tiempo' : 'Sin hora exacta', u.lateMin == null ? '' : u.lateMin,
+      !u.bySdt ? 'Igual que CPT' : u.lateL === true ? 'Tarde' : u.lateL === false ? 'A tiempo' : 'Sin hora exacta',
+      u.bySdt && u.lateLMin != null ? u.lateLMin : '', u.note || '', u.noteAt ? dt(u.noteAt) : '']);
+    const csv = '\uFEFF' + [head].concat(rows).map(r => r.map(q).join(',')).join('\r\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    a.download = `Salidas_${R.meta.date}_${SHIFT_NAMES[R.meta.type].replace(/\s+/g, '_')}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    toast(`📄 CSV descargado${R.noNote ? ` · ${R.noNote} tarde sin nota` : ''}`);
+  }
 
   function depCopy() {
     const R = depSummary(depSelKey());
@@ -2495,7 +2708,9 @@
     const L = [`Reporte de salidas · ${shiftLabel(R.meta)}${R.cur ? ' (en curso)' : ''}`,
       `Salidas: ${R.total} · A tiempo: ${R.ontime} · Tarde: ${R.late} · % a tiempo: ${R.pct === null ? '-' : R.pct + '%'}` +
       `${R.noadt ? ` · Sin hora exacta: ${R.noadt}` : ''}` +
-      `${R.inf ? ` · Detectadas al salir de la tabla: ${R.inf} (ADT ≈ última vez vista)` : ''}`, '',
+      `${R.inf ? ` · Detectadas al salir de la tabla: ${R.inf} (ADT ≈ última vez vista)` : ''}` +
+      `${R.bySdt ? ` · Con límite por SDT: ${R.bySdt} (${R.lateSdt} tarde vs SDT)` : ''}` +
+      `${R.anyLate ? ` · Notas: ${R.notes}${R.noNote ? `, ${R.noNote} tarde sin nota` : ''}` : ''}`, '',
       'Por hora', 'Hora\tSalidas\tTarde', ...R.byHour.map(h => `${h.h}\t${h.n}\t${h.late}`), '',
       'Por destino', 'Destino\tSalidas\tA tiempo\tTarde', ...R.byDest.map(x => `${x.d}\t${x.n}\t${x.ok}\t${x.late}`), '',
       'Detalle', DEP_COLS.join('\t'), ...depRows(R).map(r => r.join('\t')), '',
@@ -2511,8 +2726,8 @@
     const html = '<html><head><meta charset="UTF-8"><style>td,th{padding:4px 8px;border:1px solid #ccc;font-family:Arial;font-size:11px}' +
       'th{background:#232f3e;color:#fff}h2,h3{font-family:Arial}</style></head><body>' +
       `<h2>Reporte de salidas · ${esc(shiftLabel(R.meta))}${R.cur ? ' (en curso)' : ''}</h2>` +
-      tbl(['Salidas', 'A tiempo', 'Tarde', '% a tiempo', 'Sin hora exacta', 'Multi-picking'],
-          [[R.total, R.ontime, R.late, R.pct === null ? '-' : R.pct + '%', R.noadt, R.multi]], 'Resumen') +
+      tbl(['Salidas', 'A tiempo', 'Tarde', '% a tiempo', 'Sin hora exacta', 'Multi-picking', 'Límite por SDT', 'Tarde vs SDT', 'Tarde sin nota'],
+          [[R.total, R.ontime, R.late, R.pct === null ? '-' : R.pct + '%', R.noadt, R.multi, R.bySdt, R.lateSdt, R.noNote]], 'Resumen') +
       tbl(['Hora', 'Salidas', 'Tarde'], R.byHour.map(h => [h.h, h.n, h.late]), 'Por hora') +
       tbl(['Destino', 'Salidas', 'A tiempo', 'Tarde'], R.byDest.map(x => [x.d, x.n, x.ok, x.late]), 'Por destino') +
       tbl(DEP_COLS, depRows(R), 'Detalle') + '</body></html>';
@@ -2525,6 +2740,23 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     toast('📊 Excel descargado');
   }
+
+  const UPD_CSS = `
+    .obp-updbox { margin-top:10px; padding:8px 9px; border:1px solid #e2e8f0; border-radius:9px; background:#fff; }
+    .obp-updbox b.new { color:#0b7a3e; }
+    .obp-updbox .ok { color:#16a34a; font-weight:600; }
+    .obp-updbox .bad { color:#dc2626; font-weight:600; font-size:11px; }
+    .obp-updbox .obp-row { margin-top:6px; }
+    .obp-updbox .obp-btn[disabled] { opacity:.5; cursor:default; }
+    .obp-updnotes { margin:6px 0 0; padding-left:16px; color:#334155; font-size:11px; max-height:110px; overflow:auto; }
+    .obp-updnotes li { margin:1px 0; }
+    .obp-tabs button.upd { position:relative; }
+    .obp-tabs button.upd::after { content:'⬆'; position:absolute; top:-5px; right:-2px; font-size:9px; line-height:14px;
+      width:14px; height:14px; border-radius:50%; background:#16a34a; color:#fff; }
+    .obp-bubble.upd::before { content:'⬆'; position:absolute; bottom:-5px; left:-5px; width:18px; height:18px; border-radius:50%;
+      background:#16a34a; color:#fff; font-size:11px; line-height:18px; text-align:center; border:2px solid #fff; }
+    .obp-al.t-upd { border-left-color:#16a34a; background:#f0fdf4; }
+  `;
 
   const SDT_CSS = `
     td.sspcpt-sdtcell { outline:2px solid #ff6f00 !important; outline-offset:-2px; font-weight:700 !important; }
@@ -2581,7 +2813,173 @@
     .obp-dh td.bar i { display:block; height:7px; border-radius:4px; background:#0073bb; }
     .obp-dh td.bar i.l { background:#e53935; margin-top:2px; height:4px; }
     .obp-dh td.bar i[style="width:0%"] { display:none; }
+    .obp-sdtnote { margin-top:6px; padding:5px 8px; border-radius:7px; background:#fff3e0; color:#8a4b00; font-size:11px; }
+    .obp-nonote { margin-top:6px; padding:5px 8px; border-radius:7px; background:#ffe0e0; color:#9b1c1c; font-size:11px;
+      font-weight:600; cursor:pointer; }
+    .obp-nonote:hover { background:#ffd0d0; }
+    .obp-hrow { display:flex; align-items:center; justify-content:space-between; }
+    .obp-sw.sm { padding:0; font-size:10.5px; text-transform:none; letter-spacing:0; color:#475569; gap:6px; }
+    .obp-sw.sm i { width:26px; height:15px; } .obp-sw.sm i::after { width:11px; height:11px; }
+    .obp-sw.sm input:checked + i::after { left:13px; }
+    .obp-dlist { max-height:230px; overflow:auto; border:1px solid #eef2f7; border-radius:8px; margin-top:4px;
+      overscroll-behavior:contain; scrollbar-width:thin; }
+    .obp-dr { padding:6px 8px; border-bottom:1px solid #f1f5f9; }
+    .obp-dr:last-child { border-bottom:none; }
+    .obp-dr.need { background:#fffafa; box-shadow:inset 3px 0 #e53935; }
+    .obp-dr .l1 { display:flex; flex-wrap:wrap; align-items:center; gap:4px; font-size:11.5px; }
+    .obp-dr .tm { margin-left:auto; color:#64748b; font-size:10.5px; }
+    .obp-dr .tm b.sdt { color:#b45309; }
+    .obp-pill.u-sdt { background:#ff6f00; }
+    .obp-ntxt { margin-top:3px; font-size:11px; color:#334155; background:#f8fafc; border-radius:6px; padding:3px 7px; cursor:pointer; }
+    .obp-ntxt:hover { background:#eef2f7; }
+    .obp-nbtn { margin-top:3px; border:1px dashed #cbd5e1; background:#fff; border-radius:6px; padding:2px 8px; cursor:pointer;
+      font:600 10.5px 'Segoe UI',Arial,sans-serif; color:#64748b; }
+    .obp-nbtn.need { border-color:#e53935; color:#c62828; }
+    .obp-nedit { display:flex; gap:4px; margin-top:4px; }
+    .obp-nedit input { flex:1; min-width:0; border:1px solid #ff9900; border-radius:6px; padding:4px 7px; font:11.5px 'Segoe UI',Arial,sans-serif; }
+    .obp-nedit .obp-btn { padding:3px 8px; }
   `;
+
+  /* =====================================================================
+   *  ACTUALIZACIONES DESDE GITHUB
+   * ===================================================================== */
+  const updState = () => { const o = GM_getValue(K.upd, {}); return o && typeof o === 'object' ? o : {}; };
+  const setUpd = patch => { const u = Object.assign(updState(), patch); GM_setValue(K.upd, u); return u; };
+
+  // Compara versiones por partes: 2.10 > 2.9, 3.0 > 2.9.1
+  function cmpVer(a, b) {
+    const pa = String(a || '0').split('.').map(x => parseInt(x, 10) || 0);
+    const pb = String(b || '0').split('.').map(x => parseInt(x, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const d = (pa[i] || 0) - (pb[i] || 0);
+      if (d) return d > 0 ? 1 : -1;
+    }
+    return 0;
+  }
+
+  function fetchText(url) {
+    return new Promise((resolve, reject) => {
+      const u = url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();   // evita la caché de GitHub
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'GET', url: u, timeout: 15000, headers: { 'Cache-Control': 'no-cache' },
+          onload: r => (r.status >= 200 && r.status < 300 ? resolve(r.responseText)
+            : reject(Object.assign(new Error('HTTP ' + r.status), { status: r.status }))),
+          onerror: () => reject(new Error('Sin conexión con GitHub')),
+          ontimeout: () => reject(new Error('GitHub tardó demasiado en responder')),
+        });
+      } else {
+        fetch(u, { cache: 'no-store' }).then(r => (r.ok ? r.text() : Promise.reject(Object.assign(new Error('HTTP ' + r.status), { status: r.status }))))
+          .then(resolve, reject);
+      }
+    });
+  }
+
+  // Lee @version y las notas "CAMBIOS vX" del archivo publicado
+  function parseRemote(text) {
+    const m = /^\/\/\s*@version\s+(\S+)/m.exec(text);
+    if (!m) return null;
+    const ver = m[1];
+    const notes = [];
+    const re = /^ \* CAMBIOS v(\S+)\s*$/gm;
+    let x;
+    while ((x = re.exec(text))) {
+      if (cmpVer(x[1], VERSION) <= 0) continue;               // solo lo que es nuevo para esta copia
+      const block = text.slice(x.index + x[0].length).split(/\n \*\s*\n| \* CAMBIOS v|\*\//)[0];
+      block.split('\n').map(l => l.replace(/^\s*\*\s*-?\s*/, '').trim()).filter(Boolean)
+        .forEach(l => notes.push(`v${x[1]}: ${l}`));
+    }
+    return { ver, notes: notes.slice(0, 12) };
+  }
+
+  let updBusy = false;
+  async function checkUpdates(manual) {
+    if (updBusy) return;
+    const st = updState();
+    if (!manual && st.checked && Date.now() - st.checked < CONFIG.UPDATE_EVERY_H * 3600000) { renderUpdate(); return; }
+    updBusy = true;
+    setUpd({ checked: Date.now() });                           // reserva la revisión para que otra pestaña no la repita
+    renderUpdate('Buscando…');
+    try {
+      const r = parseRemote(await fetchText(CONFIG.UPDATE_URL));
+      if (!r) throw new Error('El archivo de GitHub no tiene @version');
+      const u = setUpd({ remote: r.ver, notes: r.notes, err: '', checked: Date.now() });
+      const cmp = cmpVer(r.ver, VERSION);
+      if (cmp > 0) {
+        if (u.notified !== r.ver) {
+          setUpd({ notified: r.ver });
+          raise([{ key: 'upd|' + r.ver, type: 'upd', title: `Nueva versión v${r.ver} disponible`,
+                   text: (r.notes[0] || 'Ve a ⚙ Control → Buscar actualizaciones').replace(/^v[\d.]+:\s*/, ''), rowId: null }]);
+        }
+        if (manual) toast(`⬆ v${r.ver} disponible (tienes v${VERSION})`);
+      } else if (manual) {
+        toast(cmp === 0 ? `✅ Tienes la última versión (v${VERSION})` : `GitHub tiene v${r.ver} y esta copia es v${VERSION}: sube la versión nueva`);
+      }
+      BUG.info('upd', `GitHub: v${r.ver} · local: v${VERSION}`);
+    } catch (e) {
+      const msg = e.status === 404 ? 'No encontré el archivo en GitHub (revisa la ruta o que el repositorio sea accesible)'
+                : e.message || String(e);
+      setUpd({ err: msg, checked: Date.now() });
+      BUG.warn('upd', `No se pudo revisar actualizaciones: ${msg}`);
+      if (manual) toast(`⚠ ${msg}`);
+    } finally {
+      updBusy = false;
+      renderUpdate();
+    }
+  }
+
+  function installUpdate() {
+    if (/\.user\.js(\?|$)/i.test(CONFIG.UPDATE_URL)) { window.open(CONFIG.UPDATE_URL, '_blank'); return; }
+    // El archivo no termina en .user.js: Tampermonkey no abre el instalador desde el enlace,
+    // pero sí actualiza con su propia revisión (usa @updateURL).
+    const box = S.panel && S.panel.querySelector('#obp-updhow');
+    if (box) box.hidden = false;
+    toast('Tampermonkey → menú de la extensión → "Buscar actualizaciones de userscripts"');
+  }
+
+  function renderUpdate(busyMsg) {
+    const p = S.panel;
+    if (!p) return;
+    const st = updState();
+    const newer = st.remote && cmpVer(st.remote, VERSION) > 0;
+    const tabBtn = p.querySelector('.obp-tabs button[data-t="ctl"]');
+    if (tabBtn) tabBtn.classList.toggle('upd', !!newer);
+    const bub = p.querySelector('.obp-bubble');
+    if (bub) bub.classList.toggle('upd', !!newer);
+    const box = p.querySelector('#obp-upd');
+    if (!box) return;
+    let status;
+    if (busyMsg) status = `<span class="obp-sub">${esc(busyMsg)}</span>`;
+    else if (st.err) status = `<span class="bad">⚠ ${esc(st.err)}</span>`;
+    else if (!st.remote) status = '<span class="obp-sub">Sin revisar todavía</span>';
+    else if (newer) status = `<b class="new">⬆ v${esc(st.remote)} disponible</b>`;
+    else if (cmpVer(st.remote, VERSION) === 0) status = '<span class="ok">✅ Última versión</span>';
+    else status = `<span class="obp-sub">GitHub tiene v${esc(st.remote)} (esta copia es más nueva: súbela)</span>`;
+    box.innerHTML = `
+      <div class="obp-swrow"><span>⬆ Versión <b>v${VERSION}</b></span>${status}</div>
+      ${newer && st.notes && st.notes.length ? `<ul class="obp-updnotes">${st.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+      <div class="obp-row">
+        ${newer ? '<button class="obp-btn pri" data-a="updinstall">⬆ Instalar actualización</button>' : ''}
+        <button class="obp-btn${newer ? '' : ' pri'}" data-a="updcheck"${busyMsg ? ' disabled' : ''}>🔄 Buscar actualizaciones</button>
+        <button class="obp-btn" data-a="updpage" title="Abrir el archivo en GitHub">GitHub</button>
+      </div>
+      <div class="obp-info" id="obp-updhow" hidden>
+        Para instalar: ícono de <b>Tampermonkey</b> en el navegador → <b>Buscar actualizaciones de userscripts</b>
+        (o Panel de control → Utilidades). Luego recarga esta página.
+      </div>
+      <div class="obp-sub">${st.checked ? `Última revisión ${fmtHM(new Date(st.checked))}` : ''} · revisa sola cada ${CONFIG.UPDATE_EVERY_H} h</div>`;
+  }
+
+  // Aviso único después de actualizar
+  function updWelcome() {
+    const st = updState();
+    if (st.ran && cmpVer(VERSION, st.ran) > 0) {
+      const notes = (st.notes || []).filter(n => cmpVer(n.slice(1).split(':')[0], st.ran) > 0);
+      toast(`✅ Actualizado a v${VERSION}`);
+      BUG.info('upd', `Actualizado de v${st.ran} a v${VERSION}${notes.length ? ' · ' + notes.join(' | ') : ''}`);
+    }
+    if (st.ran !== VERSION) setUpd({ ran: VERSION });
+  }
 
   /* ---------- Registro de peticiones de SSP (solo ruta y tamaño; nunca cuerpos ni encabezados) ---------- */
   function redactUrl(u) {
