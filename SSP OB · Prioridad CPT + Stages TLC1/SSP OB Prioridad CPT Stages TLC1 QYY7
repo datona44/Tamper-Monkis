@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SSP OB · Prioridad CPT + Stages TLC1/QYY7
 // @namespace    https://trans-logistics.amazon.com/
-// @version      2.5.1
+// @version      2.8
 // @description  Ordena las cargas del Outbound Dock por CPT, las colorea por cercanía (rojo <1h, amarillo 1–3h, verde >3h, negro RLB1 sin carrier), alerta también las unidades del otro nodo (TLC1 ⇄ QYY7, multi-picking) y muestra los pallets en STG por destino. Incluye Bug Service.
 // @author       datonat (consulta GraphQL de Stages basada en "OB Stages Finder" de jrgmz)
 // @match        https://trans-logistics.amazon.com/ssp/dock/*
@@ -70,12 +70,32 @@
  *
  * CAMBIOS v2.5.1
  *  - Nuevos destinos con Stage solo en QYY7: VXK4, VXC3, SXX3 (STG-VXK4, STG-VXC3, STG-SXX3).
+ *
+ * CAMBIOS v2.6
+ *  - Nuevos Stages en QYY7: SXX7 y SSM1.
+ *  - 📦 Stages: lista con desplazamiento (encabezado y TOTAL fijos), buscador, orden (A–Z / menos pallets /
+ *    próximo CPT) y opción "Solo destinos con cargas". Conserva la posición al actualizarse.
+ *  - Agregar / quitar Stages desde el panel (sin editar el código). Aplica a todas las pestañas y a Tantei.
+ *    Sigue siendo 1 consulta por nodo, sin importar cuántos destinos haya.
+ *
+ * CAMBIOS v2.7
+ *  - Límite de carga: si el SDT es distinto al CPT (citas mal programadas), manda la hora MÁS TEMPRANA de las dos.
+ *    Se usa para ordenar, colorear, el tiempo restante, las alertas (también del otro nodo) y "Próx. CPT".
+ *  - Etiqueta "⏱ 0:45 · SDT" cuando manda el SDT, celda SDT resaltada y aviso "SDT ≠ CPT" en el panel.
+ *  - ⚙ Control → "Límite de carga": Más temprano (CPT/SDT) o Solo CPT (para cuando se corrijan las citas).
+ *  - El reporte de salidas sigue midiendo "a tiempo" solo contra el CPT.
+ *
+ * CAMBIOS v2.8
+ *  - El SDT manda solo si la caja ya está en el sitio (✓ en la columna Trailer) y el SDT es más temprano que el CPT.
+ *    Sin caja confirmada manda el CPT y la unidad muestra "SDT hh:mm · sin caja". Al llegar la caja cambia sola.
+ *  - ⚙ Control → Límite de carga: "SDT solo con caja en sitio" (nuevo, predeterminado), "Siempre el más temprano", "Solo CPT".
+ *  - Aviso si no se encuentra la columna Trailer o no se detecta ningún ✓; el reporte 🐞 muestra cómo viene esa celda.
  */
 
 (function () {
   'use strict';
 
-  const VERSION = '2.5.1';
+  const VERSION = '2.8';
   const TAG = '[OB-PRIO]';
   const PATH = location.pathname;
   const PAGE = /\/ssp\/dock\/hrz\/ob/i.test(PATH) ? 'OB'
@@ -89,6 +109,7 @@
     RED_MAX: 60,       // 0 – 60 min    → ROJO
     YELLOW_MAX: 180,   // 60 – 180 min  → AMARILLO   · > 180 min → VERDE · CPT pasado → VENCIDO
     RECALC_MS: 30000,
+    SDT_DIFF_MIN: 1,          // SDT y CPT se consideran distintos si difieren en más de 1 min
     USER_PAUSE_MS: 10000,     // No reordenar 10 s después de un clic en la tabla
     DATE_ORDER: 'MDY',
 
@@ -99,6 +120,8 @@
       vrid:    ['vr id', 'vrid', 'load id', 'trip id'],
       carrier: ['carrier', 'transportista', 'scac'],
       adt:     ['adt', 'actual departure time', 'actual departure'],
+      sdt:     ['sdt', 'scheduled departure time', 'scheduled departure'],
+      trailer: ['trailer', 'trailer id', 'remolque', 'caja'],
     },
     DONE_STATUS_REGEX: /depart|salid|cancel|complet|finaliz/i,
     RLB_REGEX: /\bRLB1\b/i,
@@ -108,7 +131,7 @@
     DESTINATIONS: {
       TLC1: ['BJX1', 'GDL1', 'HMO3', 'MEX2', 'MEX6', 'MID1', 'MTY1', 'MTY3', 'MEX3', 'TIJ1'],
       QYY7: ['BJX1', 'GDL1', 'HMO3', 'MEX2', 'MEX6', 'MID1', 'MTY1', 'MTY3', 'MEX3', 'TIJ1', 'VXK6', 'VXK7',
-             'VXK4', 'VXC3', 'SXX3'],
+             'VXK4', 'VXC3', 'SXX3', 'SXX7', 'SSM1'],
     },
     GRAPHQL_ENDPOINT: 'https://trans-logistics.amazon.com/sortcenter/tantei/graphql',
     TANTEI_URL: 'https://trans-logistics.amazon.com/sortcenter/tantei?nodeId=TLC1',
@@ -331,8 +354,26 @@
    * ===================================================================== */
   const STG = { fetching: false, lastOk: null, msg: '' };
 
+  /* ---------- Lista de destinos con Stage (código + cambios hechos desde el panel) ---------- */
+  let DL = null, DLt = 0;
+  function destList(node) {
+    if (!DL || Date.now() - DLt > 3000) {
+      const pr = GM_getValue(K.prefs, {}) || {};
+      const add = pr.stgAdd || {}, del = pr.stgDel || {};
+      DL = {};
+      CONFIG.SITES.forEach(n => {
+        const base = (CONFIG.DESTINATIONS[n] || []).concat(add[n] || []);
+        DL[n] = base.filter((d, i) => base.indexOf(d) === i && !(del[n] || []).includes(d));
+      });
+      DLt = Date.now();
+    }
+    return DL[node] || [];
+  }
+  const resetDestCache = () => { DL = null; };
+
   async function gqlStages(token, node) {
-    const dests = CONFIG.DESTINATIONS[node];
+    const dests = destList(node);
+    if (!dests.length) return { counts: {}, more: {} };
     const body = JSON.stringify({
       query: SEARCH_QUERY,
       variables: { queryInput: dests.map(d => ({ nodeId: node, searchId: 'STG-' + d, searchIdType: 'UNKNOWN' })) },
@@ -451,6 +492,16 @@
     if (st && st.byNode) {
       CONFIG.SITES.forEach(n => L.push(`  ${n}: ${Object.entries(st.byNode[n] || {}).map(([d, v]) => `${d}=${v}`).join(' ')}`));
     }
+    try {
+      const pr = GM_getValue(K.prefs, {}) || {};
+      CONFIG.SITES.forEach(n => {
+        const missing = destList(n).filter(d => !(st && st.byNode && st.byNode[n] && d in st.byNode[n]));
+        L.push(`  Lista ${n}: ${destList(n).length} Stages` +
+          `${(pr.stgAdd && pr.stgAdd[n] || []).length ? ' · agregados: ' + pr.stgAdd[n].join(',') : ''}` +
+          `${(pr.stgDel && pr.stgDel[n] || []).length ? ' · quitados: ' + pr.stgDel[n].join(',') : ''}` +
+          `${missing.length ? ' · sin dato aún: ' + missing.join(',') : ''}`);
+      });
+    } catch (e) { L.push('Lista de Stages: error ' + e.message); }
     if (PAGE === 'OB') {
       L.push(...diagOB());
       L.push(`Alertas: ${JSON.stringify(P.alerts)} · silenciado: ${snoozed() ? 'hasta ' + fmtHM(new Date(P.snoozeUntil)) : 'no'}` +
@@ -604,8 +655,9 @@
   /* =====================================================================
    *  MODO OUTBOUND DOCK
    * ===================================================================== */
-  const CLS = ['sspcpt-over', 'sspcpt-red', 'sspcpt-yellow', 'sspcpt-green', 'sspcpt-rlb', 'sspcpt-done'];
-  const DEF_PREFS = { sortOn: true, doneMode: 'bottom', min: false, pos: null, tab: 'ctl', showAll: true, bgReloadMin: 0, depOn: true, depShift: null, stgMin: CONFIG.STAGES_DEFAULT_MIN };
+  const CLS = ['sspcpt-over', 'sspcpt-red', 'sspcpt-yellow', 'sspcpt-green', 'sspcpt-rlb', 'sspcpt-done', 'sspcpt-sdt'];
+  const DEF_PREFS = { sortOn: true, doneMode: 'bottom', min: false, pos: null, tab: 'ctl', showAll: true, bgReloadMin: 0, depOn: true, depShift: null, stgMin: CONFIG.STAGES_DEFAULT_MIN,
+                      stgSort: 'dest', stgOnlyLoads: false, stgAdd: {}, stgDel: {}, limitMode: 'site', limitVer: 2 };
   const DEF_ALERTS = { on: true, sound: true, desk: true, title: true, over: true, red: true, rlb: true,
                        stgErr: true, cross: true, overRepeatMin: 10, rlbMin: 180 };
   const P = Object.assign({}, DEF_PREFS, GM_getValue(K.prefs, {}) || {});
@@ -613,6 +665,12 @@
   P.snoozeUntil = P.snoozeUntil || 0;
   delete P.side;
   const savePrefs = () => GM_setValue(K.prefs, P);
+  if ((P.limitVer || 0) < 2) {            // v2.7 → v2.8: el modo "más temprano" pasa a "SDT solo con caja en sitio"
+    if (P.limitMode !== 'cpt') P.limitMode = 'site';
+    P.limitVer = 2;
+    savePrefs();
+  }
+  const LIMIT_NAMES = { site: 'SDT solo con caja en sitio', early: 'siempre el más temprano (CPT o SDT)', cpt: 'Solo CPT' };
   const S = { observer: null, timer: null, panel: null, busyUntil: 0, busyTimer: null, res: null,
               destInfo: {}, miss: { table: 0, dest: 0 }, lenTried: {}, justDragged: false,
               rowById: new Map(), alertInit: false, unacked: [], history: [], audio: null, baseTitle: '',
@@ -626,7 +684,7 @@
               })(),
               node: null, nodeSrc: '', remote: null, multi: 0, localVrids: new Set(), lastUnits: null,
               snapSig: '', snapAt: 0, lastFeedT: 0, net: [], depSeen: new Map(),
-              nodeOk: false, netNode: null, prevTotal: 0, dwLast: new Map(), dwWarn: 0,
+              stgQ: '', stgHtml: '', nodeOk: false, netNode: null, prevTotal: 0, dwLast: new Map(), dwWarn: 0,
               reloadAt: Date.now(), hiddenSince: document.hidden ? Date.now() : 0 };
 
   // Firefox copia sessionStorage al duplicar una pestaña → dos pestañas con el mismo id. Se detecta y se cambia.
@@ -657,6 +715,42 @@
     return 'green';
   }
 
+  // Límite de carga = CPT, salvo que el SDT sea distinto y más temprano (modo 'early').
+  // ¿La caja está en el sitio? SSP lo marca con ✓ junto al número de caja (columna Trailer).
+  // true = ✓ detectado · false = sin ✓ · null = no hay columna Trailer
+  const ONSITE_TXT = /[✓✔☑]/;
+  const ONSITE_ATTR = /check|arriv|on ?-?site|in ?-?yard|checked.?in|en sitio|lleg|present/i;
+  const ONSITE_NOT = /uncheck|not.?arriv|no.?lleg|pending|pendiente|missing|times|remove/i;
+  function trailerOnSite(cell) {
+    if (!cell) return null;
+    const k = cell.cloneNode(true);
+    k.querySelectorAll('.sspcpt-badge, .sspcpt-stg').forEach(e => e.remove());
+    if (ONSITE_TXT.test(k.textContent || '')) return true;
+    for (const e of k.querySelectorAll('*')) {
+      const cls = typeof e.className === 'string' ? e.className : (e.getAttribute && e.getAttribute('class')) || '';
+      const attr = [cls, e.getAttribute('title'), e.getAttribute('alt'), e.getAttribute('aria-label'),
+                    e.getAttribute('data-original-title'), e.getAttribute('data-icon')].filter(Boolean).join(' ');
+      if (!attr || ONSITE_NOT.test(attr)) continue;
+      if (/glyphicon-ok\b|fa-check\b|icon-ok\b|\btick\b/i.test(attr) || ONSITE_ATTR.test(attr)) return true;
+    }
+    return false;
+  }
+
+  // Límite de carga. Modo 'site': SDT solo si es más temprano Y la caja está en el sitio.
+  function loadLimit(cpt, sdt, onSite) {
+    const diff = !!(cpt && sdt && Math.abs(sdt - cpt) > CONFIG.SDT_DIFF_MIN * 60000);
+    const earlier = diff && sdt < cpt;
+    const mode = P.limitMode;
+    const useSdt = earlier && (mode === 'early' || (mode === 'site' && onSite === true));
+    const wait = earlier && mode === 'site' && onSite !== true;   // manda el CPT hasta que llegue la caja
+    if (useSdt) return { t: sdt, src: 'SDT', diff, wait: false };
+    if (cpt) return { t: cpt, src: 'CPT', diff, wait };
+    if (mode !== 'cpt' && sdt) return { t: sdt, src: 'SDT', diff: false, wait: false };   // sin CPT legible
+    return { t: null, src: null, diff: false, wait: false };
+  }
+
+  const bySdtNow = lim => lim.src === 'SDT' && lim.diff;
+
   function isMainRow(tr, idx) {
     const need = Math.max(idx.cpt, idx.dest, idx.status);
     if (tr.cells.length <= need) return false;
@@ -674,7 +768,7 @@
   }
 
   function stageChips(key, st) {
-    const nodes = CONFIG.SITES.filter(n => CONFIG.DESTINATIONS[n].includes(key));
+    const nodes = CONFIG.SITES.filter(n => destList(n).includes(key));
     if (!nodes.length) return null;
     const w = document.createElement('span');
     w.className = 'sspcpt-stg';
@@ -808,7 +902,8 @@
       const { table, idx } = found;
       const now = new Date();
       const st = GM_getValue(K.stages, null);
-      const counts = { over: 0, red: 0, yellow: 0, green: 0, rlb: 0, done: 0, nocpt: 0 };
+      const counts = { over: 0, red: 0, yellow: 0, green: 0, rlb: 0, done: 0, nocpt: 0, sdt: 0, sdtOn: 0, sdtWait: 0 };
+      let siteRows = 0, siteYes = 0;
       const destInfo = {};
       let total = 0, unparsed = 0, sample = '', multi = 0;
       const paused = Date.now() < S.busyUntil;
@@ -833,12 +928,35 @@
           if (!isMainRow(tr, idx)) { if (cur) cur.rows.push(tr); continue; }
           tr.classList.remove(...CLS);
           tr.querySelectorAll('.sspcpt-badge, .sspcpt-stg').forEach(e => e.remove());
+          tr.querySelectorAll('.sspcpt-sdtcell').forEach(e => { e.classList.remove('sspcpt-sdtcell', 'wait'); e.removeAttribute('title'); });
           const c = tr.cells;
           const cptRaw = rawText(c[idx.cpt]);
           const cpt = parseCPT(cptRaw, now);
+          const sdt = idx.sdt >= 0 ? parseCPT(rawText(c[idx.sdt]), now) : null;
+          const onSite = idx.trailer >= 0 ? trailerOnSite(c[idx.trailer]) : null;
+          if (idx.trailer >= 0 && rawText(c[idx.trailer])) { siteRows++; if (onSite) siteYes++; }
+          const lim = loadLimit(cpt, sdt, onSite);
           const done = idx.status >= 0 && CONFIG.DONE_STATUS_REGEX.test(rawText(c[idx.status]));
           const rlb = idx.carrier >= 0 ? isRLB(rawText(c[idx.carrier])) : isRLB('', rawText(tr));
-          const min = cpt ? (cpt - now) / 60000 : null;
+          const min = lim.t ? (lim.t - now) / 60000 : null;
+          const bySdt = lim.src === 'SDT';
+          const siteTxt = onSite === true ? 'caja en sitio ✓' : onSite === false ? 'caja NO confirmada en sitio' : 'sin columna Trailer';
+          const limTitle = lim.diff
+            ? `CPT ${fmtHM(cpt)} · SDT ${fmtHM(sdt)} · ${siteTxt}\n→ límite de carga: ${lim.src} ${fmtHM(lim.t)}` +
+              (lim.wait ? '\nCambiará al SDT en cuanto la caja esté en el sitio' : '') +
+              (P.limitMode === 'cpt' ? ' (modo Solo CPT)' : '')
+            : '';
+          if (lim.diff && !done) {
+            tr.classList.add('sspcpt-sdt');
+            counts.sdt++;
+            if (bySdtNow(lim)) counts.sdtOn++;
+            if (lim.wait) counts.sdtWait++;
+            if (c[idx.sdt]) {
+              c[idx.sdt].classList.add('sspcpt-sdtcell');
+              c[idx.sdt].classList.toggle('wait', !!lim.wait);
+              c[idx.sdt].title = limTitle;
+            }
+          }
           const dkey = idx.dest >= 0 ? destKey(rawText(c[idx.dest])) : '';
           if (cptRaw && !cpt) { unparsed++; if (!sample) sample = cptRaw; }
 
@@ -847,7 +965,12 @@
           if (cls) { tr.classList.add('sspcpt-' + cls); counts[cls]++; } else counts.nocpt++;
 
           if (done) addBadge(c[idx.cpt], '✔ Completado', 'b-done');
-          else if (min !== null) addBadge(c[idx.cpt], min < 0 ? `VENCIDO ${fmtDiff(min)}` : `⏱ ${fmtDiff(min)}`, 'b-' + u);
+          else if (min !== null) {
+            addBadge(c[idx.cpt], (min < 0 ? `VENCIDO ${fmtDiff(min)}` : `⏱ ${fmtDiff(min)}`) + (bySdt ? ' · SDT' : ''),
+              'b-' + u + (bySdt ? ' b-bysdt' : ''),
+              limTitle || 'Tiempo restante al CPT (h:mm) según la hora de este equipo');
+            if (lim.wait) addBadge(c[idx.cpt], `SDT ${fmtHM(sdt)} · sin caja`, 'b-sdtwait', limTitle);
+          }
           if (rlb && !done) {
             addBadge(idx.carrier >= 0 ? c[idx.carrier] : c[idx.cpt], 'RLB1 · sin carrier', 'b-rlb',
               'Carga en RLB1: todavía no tiene carrier asignado');
@@ -856,10 +979,11 @@
           if (idx.dest >= 0 && c[idx.dest] && !done) {
             const chips = stageChips(dkey, st);
             if (chips) c[idx.dest].appendChild(chips);
-            const di = destInfo[dkey] || (destInfo[dkey] = { loads: 0, next: undefined, rlb: 0 });
+            const di = destInfo[dkey] || (destInfo[dkey] = { loads: 0, next: undefined, nextSdt: false, rlb: 0, sdt: 0 });
             di.loads++;
             if (rlb) di.rlb++;
-            if (min !== null && (di.next === undefined || min < di.next)) di.next = min;
+            if (lim.diff) di.sdt++;
+            if (min !== null && (di.next === undefined || min < di.next)) { di.next = min; di.nextSdt = bySdt; }
           }
           const vrid = idx.vrid >= 0 ? rawText(c[idx.vrid]) : '';
           if (P.depOn && vrid) {
@@ -880,15 +1004,17 @@
           const ru = vrid ? remoteByVrid.get(vrid) : null;
           if (ru) {
             multi++;
-            const rmin = ru.cpt != null ? (ru.cpt - now.getTime()) / 60000 : null;
+            const rt = ru.lim != null ? ru.lim : ru.cpt;
+            const rmin = rt != null ? (rt - now.getTime()) / 60000 : null;
             addBadge(c[idx.vrid], `⇄ MULTI · ${remote.node}${ru.done ? ' ✔' : rmin !== null ? ' ⏱ ' + fmtDiff(rmin) : ''}`, 'b-multi',
               `Multi-picking: esta unidad también recoge en ${remote.node}\nEstado en ${remote.node}: ${ru.st || 'sin estado'}`);
           }
 
           units.push({ id: rowId, vrid, dest: dkey, cpt: cpt ? cpt.getTime() : null, done, rlb,
+                       lim: lim.t ? lim.t.getTime() : null, ls: lim.src || '',
                        st: idx.status >= 0 ? rawText(c[idx.status]).replace(/\s*since\b.*$/i, '').slice(0, 40) : '' });
           if (!done && min !== null) {
-            cands.push({ id: rowId, vrid, dest: dkey, min, rlb, cpt, node: S.node, multi: !!ru });
+            cands.push({ id: rowId, vrid, dest: dkey, min, rlb, cpt, lim: lim.t, ls: lim.src, node: S.node, multi: !!ru });
           }
           cur = { tr, rows: [tr], min, done };
           groups.push(cur);
@@ -901,10 +1027,11 @@
       if (remote && P.alerts.cross) {
         const nowMs = now.getTime();
         remote.units.forEach(ru => {
-          if (ru.done || ru.cpt == null) return;
+          const rt = ru.lim != null ? ru.lim : ru.cpt;
+          if (ru.done || rt == null) return;
           const isMulti = !!(ru.vrid && localVrids.has(ru.vrid));
-          cands.push({ id: ru.id, vrid: ru.vrid, dest: ru.dest, min: (ru.cpt - nowMs) / 60000, rlb: ru.rlb,
-                       cpt: new Date(ru.cpt), node: remote.node, remote: true, multi: isMulti, localId: isMulti ? ru.vrid : null });
+          cands.push({ id: ru.id, vrid: ru.vrid, dest: ru.dest, min: (rt - nowMs) / 60000, rlb: ru.rlb,
+                       cpt: ru.cpt != null ? new Date(ru.cpt) : new Date(rt), lim: new Date(rt), ls: ru.ls || 'CPT', node: remote.node, remote: true, multi: isMulti, localId: isMulti ? ru.vrid : null });
         });
       }
 
@@ -915,6 +1042,11 @@
       S.miss.adt = idx.adt < 0 ? (S.miss.adt || 0) + 1 : 0;
       S.miss.car = idx.carrier < 0 ? (S.miss.car || 0) + 1 : 0;
       S.miss.node = !S.nodeOk ? (S.miss.node || 0) + 1 : 0;
+      S.miss.trl = P.limitMode === 'site' && idx.trailer < 0 ? (S.miss.trl || 0) + 1 : 0;
+      S.miss.chk = P.limitMode === 'site' && idx.trailer >= 0 && siteRows >= 5 && !siteYes ? (S.miss.chk || 0) + 1 : 0;
+      if (S.miss.trl === 3) BUG.warn('limit', 'Sin columna Trailer: no se puede confirmar la caja en sitio, manda el CPT');
+      if (S.miss.chk === 3) BUG.warn('limit', `No detecté el ✓ en ninguna de ${siteRows} cajas: mándame el reporte 🐞 para ajustar la detección`);
+      S.site = { col: idx.trailer >= 0, rows: siteRows, yes: siteYes };
       if (P.depOn && S.miss.adt === 3) BUG.warn('dep', 'Sin columna ADT: la hora de salida se toma de cuando la unidad deja de verse');
       if (S.miss.car === 3) BUG.warn('ob:findTable', 'Sin columna Carrier: RLB1 se detecta por texto de la fila');
       if (S.miss.node === 3) BUG.warn('cross', `No se confirmó si esta pestaña es TLC1 o QYY7 (pista: ${S.node || 'ninguna'}): elígelo en ⚙ Control`);
@@ -957,7 +1089,10 @@
       return out;
     }
     out.push(`Encabezados: ${f.hs.map((h, i) => `${i}:${h.trim()}`).join(' | ')}`);
-    out.push(`Columnas → cpt:${f.idx.cpt} dest:${f.idx.dest} status:${f.idx.status} vrid:${f.idx.vrid} carrier:${f.idx.carrier} adt:${f.idx.adt}`);
+    out.push(`Columnas → cpt:${f.idx.cpt} sdt:${f.idx.sdt} dest:${f.idx.dest} status:${f.idx.status} vrid:${f.idx.vrid} carrier:${f.idx.carrier} adt:${f.idx.adt}`);
+    out.push(`Límite de carga: ${LIMIT_NAMES[P.limitMode] || P.limitMode} · SDT ≠ CPT: ${S.res ? S.res.counts.sdt : '-'}` +
+      ` (${S.res ? S.res.counts.sdtOn : '-'} manda SDT, ${S.res ? S.res.counts.sdtWait : '-'} esperan caja)` +
+      ` · columna Trailer: ${f.idx.trailer >= 0 ? f.idx.trailer : 'NO'} · cajas con ✓: ${S.site ? `${S.site.yes} de ${S.site.rows}` : '-'}`);
     const rows = [...f.table.tBodies].reduce((a, b) => a.concat([...b.rows]), []);
     const mains = rows.filter(r => isMainRow(r, f.idx));
     const len = document.querySelector('.dataTables_length select, select[name$="_length"]');
@@ -969,8 +1104,32 @@
       const cr = rawText(c[f.idx.cpt]);
       const p = parseCPT(cr, now);
       const car = f.idx.carrier >= 0 ? rawText(c[f.idx.carrier]) : '-';
-      out.push(`  Carga ${i + 1}: VRID="${f.idx.vrid >= 0 ? rawText(c[f.idx.vrid]) : '-'}" · CPT="${cr}" → ${p ? fmtDate(p) + ' ' + fmtHM(p) : 'NO LEÍDO'} · Dest="${f.idx.dest >= 0 ? rawText(c[f.idx.dest]) : '-'}" → ${f.idx.dest >= 0 ? destKey(rawText(c[f.idx.dest])) : '-'} · Carrier="${car}" → ${isRLB(car) ? 'RLB1' : 'OK'} · Status="${f.idx.status >= 0 ? rawText(c[f.idx.status]) : '-'}"`);
+      const sr = f.idx.sdt >= 0 ? rawText(c[f.idx.sdt]) : '';
+      const trc = f.idx.trailer >= 0 ? c[f.idx.trailer] : null;
+      const os = trailerOnSite(trc);
+      const lm = loadLimit(p, sr ? parseCPT(sr, now) : null, os);
+      out.push(`  Carga ${i + 1}: VRID="${f.idx.vrid >= 0 ? rawText(c[f.idx.vrid]) : '-'}" · CPT="${cr}" → ${p ? fmtDate(p) + ' ' + fmtHM(p) : 'NO LEÍDO'} · SDT="${sr || '-'}" → límite ${lm.t ? lm.src + ' ' + fmtHM(lm.t) : '-'}${lm.diff ? ' (≠)' : ''}${lm.wait ? ' (espera caja)' : ''} · Trailer="${trc ? rawText(trc) : '-'}" → ${os === true ? '✓ en sitio' : os === false ? 'sin ✓' : '-'} · Dest="${f.idx.dest >= 0 ? rawText(c[f.idx.dest]) : '-'}" → ${f.idx.dest >= 0 ? destKey(rawText(c[f.idx.dest])) : '-'} · Carrier="${car}" → ${isRLB(car) ? 'RLB1' : 'OK'} · Status="${f.idx.status >= 0 ? rawText(c[f.idx.status]) : '-'}"`);
     });
+    const diffs = mains.map(r => {
+      const c = r.cells, cp = parseCPT(rawText(c[f.idx.cpt]), now);
+      const sd = f.idx.sdt >= 0 ? parseCPT(rawText(c[f.idx.sdt]), now) : null;
+      const os = trailerOnSite(f.idx.trailer >= 0 ? c[f.idx.trailer] : null);
+      const lm = loadLimit(cp, sd, os);
+      return lm.diff ? `${f.idx.vrid >= 0 ? rawText(c[f.idx.vrid]) : '?'} CPT ${fmtHM(cp)} SDT ${fmtHM(sd)} caja ${os === true ? '✓' : os === false ? 'no' : '?'} → ${lm.src}` : null;
+    }).filter(Boolean);
+    if (diffs.length) out.push(`  SDT ≠ CPT (${diffs.length}): ${diffs.slice(0, 5).join(' · ')}${diffs.length > 5 ? ' …' : ''}`);
+    if (f.idx.trailer >= 0) {
+      const html = cell => {
+        const k = cell.cloneNode(true);
+        k.querySelectorAll('.sspcpt-badge, .sspcpt-stg').forEach(e => e.remove());
+        return k.innerHTML.replace(/\s+/g, ' ').trim().slice(0, 220);
+      };
+      const withT = mains.map(r => r.cells[f.idx.trailer]).filter(cl => cl && rawText(cl));
+      const yes = withT.find(cl => trailerOnSite(cl) === true);
+      const no = withT.find(cl => trailerOnSite(cl) === false);
+      out.push(`  Celda Trailer con ✓: ${yes ? html(yes) : '(ninguna)'}`);
+      out.push(`  Celda Trailer sin ✓: ${no ? html(no) : '(ninguna)'}`);
+    }
     out.push(`Preferencias: ${JSON.stringify(P)}`);
     return out;
   }
@@ -1139,10 +1298,13 @@
 
   function mkAlert(key, type, c) {
     const who = c.vrid || c.id;
-    const where = `${c.dest || '?'} · CPT ${fmtHM(c.cpt)}${c.multi ? ' · ⇄ MULTI' : ''}`;
+    const when = c.ls === 'SDT' && c.lim
+      ? `SDT ${fmtHM(c.lim)} (CPT ${fmtHM(c.cpt)})`
+      : `CPT ${fmtHM(c.cpt)}`;
+    const where = `${c.dest || '?'} · ${when}${c.multi ? ' · ⇄ MULTI' : ''}`;
     const base = { key, type, node: c.node || null, remote: !!c.remote, rowId: c.remote ? c.localId : c.id };
     if (type === 'over') return Object.assign(base, { title: `VENCIDO ${fmtDiff(c.min)} · ${who}`, text: `${where} · la carga no ha salido` });
-    if (type === 'red') return Object.assign(base, { title: `${fmtDiff(c.min)} para el CPT · ${who}`, text: `${where} · se va a quemar` });
+    if (type === 'red') return Object.assign(base, { title: `${fmtDiff(c.min)} para el ${c.ls === 'SDT' ? 'SDT' : 'CPT'} · ${who}`, text: `${where} · se va a quemar` });
     return Object.assign(base, { title: `RLB1 sin carrier · ${who}`, text: `${where} · faltan ${fmtDiff(c.min)}` });
   }
 
@@ -1419,7 +1581,7 @@
   ];
 
   function buildPanel() {
-    GM_addStyle(OB_CSS + ALERT_CSS + CROSS_CSS + DEP_CSS);
+    GM_addStyle(OB_CSS + ALERT_CSS + CROSS_CSS + DEP_CSS + STG_CSS + SDT_CSS);
     const p = document.createElement('div');
     p.id = 'obp-panel';
     p.innerHTML = `
@@ -1435,6 +1597,7 @@
         <div class="obp-kpis">
           ${KPI_DEF.map(([k, l]) => `<div class="obp-kpi k-${k}" data-a="jump" data-k="${k}" title="Ir a la primera carga"><b data-c="${k}">0</b><span>${l}</span></div>`).join('')}
         </div>
+        <div class="obp-sdtcard" id="obp-sdtcard" data-a="jump" data-k="sdt" title="Ir a la primera unidad con SDT distinto al CPT"></div>
         <div class="obp-xstrip" id="obp-xstrip" data-a="tab" data-t="ctl" title="Ver detalle del otro nodo"></div>
         <div class="obp-tabs">
           <button data-a="tab" data-t="ctl">⚙ Control</button>
@@ -1447,6 +1610,12 @@
           <label class="obp-sw"><input type="checkbox" data-pref="sortOn"><i></i>Ordenar por CPT más próximo</label>
           <label class="obp-sw"><input type="checkbox" data-pref="doneBottom"><i></i>Completados al final</label>
           <label class="obp-sw"><input type="checkbox" data-pref="showAll"><i></i>Mostrar todas las filas (sin paginar)</label>
+          <div class="obp-swrow"><span>⏱ Límite de carga</span>
+            <select data-limit title="Cuando el SDT es distinto al CPT (citas mal programadas)">
+              <option value="site">SDT solo con caja en sitio</option>
+              <option value="early">Siempre el más temprano</option>
+              <option value="cpt">Solo CPT</option>
+            </select></div>
           <div class="obp-swrow"><span>🏷 Nodo de esta pestaña</span>
             <select data-node title="Normalmente se detecta solo por la columna Sort/Route">
               <option value="auto">Automático</option>${CONFIG.SITES.map(n => `<option value="${n}">${n}</option>`).join('')}
@@ -1503,7 +1672,28 @@
             <div id="obp-alhist"></div>
           </div>
         </div>
-        <div class="obp-pane" data-p="stg"><div id="obp-stgbox"></div></div>
+        <div class="obp-pane" data-p="stg">
+          <div class="obp-stgtools">
+            <input type="search" id="obp-stgq" placeholder="🔍 Buscar destino…" autocomplete="off">
+            <select data-stgsort title="Ordenar la lista">
+              <option value="dest">A–Z</option><option value="plt">Menos pallets</option><option value="cpt">Próx. CPT</option>
+            </select>
+          </div>
+          <label class="obp-sw"><input type="checkbox" data-pref="stgOnlyLoads"><i></i>Solo destinos con cargas</label>
+          <div class="obp-stgscroll" id="obp-stgscroll"></div>
+          <div id="obp-stgbox"></div>
+          <details class="obp-stgadd">
+            <summary>⚙ Agregar o quitar Stages</summary>
+            <div class="obp-stgform">
+              <input id="obp-stgnew" maxlength="6" placeholder="Código (p. ej. SXX9)" autocomplete="off">
+              <select id="obp-stgnode">${CONFIG.SITES.map(n => `<option value="${n}"${n === 'QYY7' ? ' selected' : ''}>${n}</option>`).join('')}<option value="*">Ambos</option></select>
+              <button class="obp-btn pri" data-a="stgadd">+ Agregar</button>
+            </div>
+            <div class="obp-sub">Busca STG-&lt;código&gt; en Tantei. Clic en ✕ para quitar un Stage.</div>
+            <div id="obp-stglist"></div>
+            <div class="obp-row"><button class="obp-btn" data-a="stgreset">Restablecer lista original</button></div>
+          </details>
+        </div>
         <div class="obp-pane" data-p="dep"><div id="obp-depbox"></div></div>
         <div class="obp-pane" data-p="bug">
           <div id="obp-buglist"></div>
@@ -1535,6 +1725,13 @@
       else if (a === 'tantei') window.open(CONFIG.TANTEI_URL, '_blank');
       else if (a === 'copy') copyReport();
       else if (a === 'clear') { BUG.clear(); onceKeys.clear(); }
+      else if (a === 'stgadd') stgAdd();
+      else if (a === 'stgdel') stgDel(el.dataset.n, el.dataset.d);
+      else if (a === 'stgreset') {
+        if (!confirm('¿Restablecer la lista de Stages a la original del script?')) return;
+        P.stgAdd = {}; P.stgDel = {}; savePrefs(); resetDestCache(); renderStgList(); S.stgHtml = ''; renderStages();
+        toast('Lista de Stages restablecida');
+      }
       else if (a === 'depcopy') depCopy();
       else if (a === 'depxls') depExcel();
       else if (a === 'bell') { P.tab = 'al'; savePrefs(); applyPanelPrefs(); }
@@ -1563,6 +1760,18 @@
     }));
 
     p.addEventListener('change', guard('ob:pref', e => {
+      const lm = e.target.closest('select[data-limit]');
+      if (lm) {
+        P.limitMode = ['site', 'early', 'cpt'].includes(lm.value) ? lm.value : 'site';
+        savePrefs();
+        BUG.info('limit', `Límite de carga: ${LIMIT_NAMES[P.limitMode]}`);
+        toast(`⏱ Límite de carga: ${LIMIT_NAMES[P.limitMode]}`);
+        S.snapSig = '';
+        applyOB();
+        return;
+      }
+      const ss = e.target.closest('select[data-stgsort]');
+      if (ss) { P.stgSort = ss.value; savePrefs(); S.stgHtml = ''; renderStages(); return; }
       const ds = e.target.closest('select[data-depsel]');
       if (ds) {
         P.depShift = ds.value === depShiftKeys()[0] ? null : ds.value;
@@ -1599,6 +1808,9 @@
       applyOB();
     }));
 
+    const q = p.querySelector('#obp-stgq');
+    q.addEventListener('input', guard('stg:search', () => { S.stgQ = q.value; S.stgHtml = ''; renderStages(); }));
+    p.querySelector('#obp-stgnew').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); stgAdd(); } });
     makeDraggable(p);
     document.addEventListener('keydown', e => {
       if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'p' || e.key === 'P' || e.code === 'KeyP')) {
@@ -1691,6 +1903,13 @@
     if (nsel) nsel.value = getNodeOv();
     const bsel = p.querySelector('[data-pref2="bgReloadMin"]');
     if (bsel) bsel.value = String(P.bgReloadMin || 0);
+    const lsel = p.querySelector('select[data-limit]');
+    if (lsel) lsel.value = LIMIT_NAMES[P.limitMode] ? P.limitMode : 'site';
+    const srt = p.querySelector('select[data-stgsort]');
+    if (srt) srt.value = P.stgSort || 'dest';
+    const olc = p.querySelector('[data-pref="stgOnlyLoads"]');
+    if (olc) olc.checked = !!P.stgOnlyLoads;
+    renderStgList();
     const ssel = p.querySelector('[data-pref2="stgMin"]');
     if (ssel) ssel.value = String(P.stgMin);
     p.querySelectorAll('[data-apref]').forEach(el => {
@@ -1720,9 +1939,21 @@
         const el = p.querySelector(`[data-c="${k}"]`);
         if (el) { el.textContent = c[k]; el.parentElement.classList.toggle('zero', !c[k]); }
       });
+      const sc = p.querySelector('#obp-sdtcard');
+      if (sc) {
+        sc.classList.toggle('on', c.sdt > 0);
+        let det;
+        if (P.limitMode === 'cpt') det = 'modo <b>Solo CPT</b>';
+        else if (P.limitMode === 'early') det = 'manda la hora más temprana';
+        else if (S.site && !S.site.col) det = '<b>⚠ no encontré la columna Trailer</b> · manda el CPT';
+        else det = `<b>${c.sdtOn}</b> con caja en sitio (manda SDT) · <b>${c.sdtWait}</b> sin caja (manda CPT)`;
+        sc.innerHTML = c.sdt
+          ? `⚠ <b>${c.sdt}</b> ${c.sdt === 1 ? 'unidad' : 'unidades'} con SDT ≠ CPT · ${det} · clic para ver`
+          : '';
+      }
       const { hs, idx } = S.res.found;
       const col = i => (i >= 0 ? `"${hs[i].trim()}"` : '⚠ no encontrada');
-      info.innerHTML = `Columnas → CPT ${esc(col(idx.cpt))} · Destino ${esc(col(idx.dest))} · Carrier ${esc(col(idx.carrier))}` +
+      info.innerHTML = `Columnas → CPT ${esc(col(idx.cpt))} · SDT ${esc(col(idx.sdt))} · Trailer ${esc(col(idx.trailer))} · Destino ${esc(col(idx.dest))} · Carrier ${esc(col(idx.carrier))}` +
         (S.res.paused ? '<br>⏸ Orden en pausa unos segundos (estás usando la tabla)' : '');
       ftl.textContent = `${S.res.total} cargas · ${c.over + c.red} urgentes`;
       const urgent = c.over + c.red;
@@ -1747,38 +1978,120 @@
   }
 
   function renderStages() {
+    const scr = S.panel && S.panel.querySelector('#obp-stgscroll');
     const box = S.panel && S.panel.querySelector('#obp-stgbox');
-    if (!box || P.tab !== 'stg' || P.min) return;
+    if (!scr || !box || P.tab !== 'stg' || P.min) return;
     const st = GM_getValue(K.stages, null);
     if (!st || !st.byNode) {
+      scr.innerHTML = '';
       box.innerHTML = '<div class="obp-info">Sin datos de Stages todavía. Usa <b>Abrir Tantei</b> (solo la primera vez o si el token vence).</div>';
       return;
     }
     const dests = [];
-    CONFIG.SITES.forEach(n => CONFIG.DESTINATIONS[n].forEach(d => { if (!dests.includes(d)) dests.push(d); }));
+    CONFIG.SITES.forEach(n => destList(n).forEach(d => { if (!dests.includes(d)) dests.push(d); }));
     const tot = {};
-    let html = `<table class="obp-st"><tr><th>Destino</th>${CONFIG.SITES.map(s => `<th>${s}</th>`).join('')}<th>Total</th><th>Cargas</th><th>Próx. CPT</th></tr>`;
-    dests.forEach(d => {
-      let sum = 0;
-      const tds = CONFIG.SITES.map(n => {
-        if (!CONFIG.DESTINATIONS[n].includes(d)) return '<td class="z">–</td>';
-        const v = (st.byNode[n] || {})[d] || 0;
+    const rows = dests.map(d => {
+      let sum = 0, pend = false;
+      const cells = CONFIG.SITES.map(n => {
+        if (!destList(n).includes(d)) return { html: '<td class="z">–</td>' };
+        const raw = (st.byNode[n] || {})[d];
+        if (raw === undefined) {   // agregado desde el panel, todavía no consultado
+          pend = true;
+          return { html: `<td class="pend" title="${n} · STG-${d}: se consulta en la próxima actualización"><a href="${tanteiUrl(n, d)}" target="_blank" rel="noopener">…</a></td>` };
+        }
+        const v = raw || 0;
         const more = st.more && st.more[n] && st.more[n][d];
         sum += v; tot[n] = (tot[n] || 0) + v;
         const lvl = v < CONFIG.STG_LOW ? 'lo' : v > CONFIG.STG_HIGH ? 'hi' : 'mid';
-        return `<td class="${lvl}" title="${n} · STG-${d}: ${v}${more ? '+' : ''} pallets"><a href="${tanteiUrl(n, d)}" target="_blank" rel="noopener">${v}${more ? '+' : ''}</a></td>`;
-      }).join('');
-      const di = S.destInfo[d];
-      const nx = di && di.next !== undefined ? `<span class="obp-pill u-${urgency(di.next)}">${fmtDiff(di.next)}</span>` : '';
-      const loads = di ? `${di.loads}${di.rlb ? `<span class="obp-rlbn" title="Sin carrier">${di.rlb} RLB1</span>` : ''}` : '';
-      html += `<tr><td><b>${esc(d)}</b></td>${tds}<td><b>${sum}</b></td><td>${loads}</td><td>${nx}</td></tr>`;
+        return { html: `<td class="${lvl}" title="${n} · STG-${d}: ${v}${more ? '+' : ''} pallets"><a href="${tanteiUrl(n, d)}" target="_blank" rel="noopener">${v}${more ? '+' : ''}</a></td>` };
+      });
+      return { d, sum, pend, cells, di: S.destInfo[d] };
     });
+    const q = (S.stgQ || '').trim().toUpperCase();
+    let view = rows.filter(r => (!q || r.d.includes(q)) && (!P.stgOnlyLoads || (r.di && r.di.loads)));
+    const nx = r => (r.di && r.di.next !== undefined ? r.di.next : Infinity);
+    if (P.stgSort === 'plt') view.sort((a, b) => a.sum - b.sum || a.d.localeCompare(b.d));
+    else if (P.stgSort === 'cpt') view.sort((a, b) => nx(a) - nx(b) || a.d.localeCompare(b.d));
+    else view.sort((a, b) => a.d.localeCompare(b.d));
+
+    let html = `<table class="obp-st"><thead><tr><th>Destino</th>${CONFIG.SITES.map(x => `<th>${x}</th>`).join('')}<th>Total</th><th>Cargas</th><th>Próx. CPT</th></tr></thead><tbody>`;
+    view.forEach(r => {
+      const nxt = r.di && r.di.next !== undefined
+        ? `<span class="obp-pill u-${urgency(r.di.next)}"${r.di.nextSdt ? ' title="Manda el SDT (más temprano que el CPT)"' : ''}>${fmtDiff(r.di.next)}${r.di.nextSdt ? ' SDT' : ''}</span>`
+        : '';
+      const loads = r.di ? `${r.di.loads}${r.di.rlb ? `<span class="obp-rlbn" title="Sin carrier">${r.di.rlb} RLB1</span>` : ''}` : '';
+      html += `<tr><td><b>${esc(r.d)}</b></td>${r.cells.map(c => c.html).join('')}<td><b>${r.pend && !r.sum ? '…' : r.sum}</b></td><td>${loads}</td><td>${nxt}</td></tr>`;
+    });
+    if (!view.length) html += `<tr><td colspan="${CONFIG.SITES.length + 4}" class="obp-empty">Ningún destino coincide${q ? ` con "${esc(q)}"` : ''}${P.stgOnlyLoads ? ' (filtro: solo con cargas)' : ''}</td></tr>`;
     const all = Object.values(tot).reduce((a, b) => a + b, 0);
-    html += `<tr class="tot"><td>TOTAL</td>${CONFIG.SITES.map(n => `<td>${tot[n] || 0}</td>`).join('')}<td>${all}</td><td></td><td></td></tr></table>`;
-    html += `<div class="obp-leg2">Pallets por Stage: <b class="lo">● menos de ${CONFIG.STG_LOW}</b>` +
-            `<b class="mid">● ${CONFIG.STG_LOW} a ${CONFIG.STG_HIGH}</b><b class="hi">● más de ${CONFIG.STG_HIGH}</b></div>`;
-    html += `<div class="obp-sub">Actualizado ${fmtHM(new Date(st.updated))} vía ${esc(st.source)}${ageMin(st.updated) > stgStaleMin() ? ' · ⚠ dato viejo' : ''} · clic en un número para abrir el STG en Tantei</div>`;
-    box.innerHTML = html;
+    html += `</tbody><tfoot><tr class="tot"><td>TOTAL</td>${CONFIG.SITES.map(n => `<td>${tot[n] || 0}</td>`).join('')}<td>${all}</td><td></td><td></td></tr></tfoot></table>`;
+
+    const foot = `<div class="obp-sub">${view.length === rows.length ? `${rows.length} destinos` : `Mostrando ${view.length} de ${rows.length} destinos`} · TOTAL incluye todos</div>` +
+      `<div class="obp-leg2">Pallets por Stage: <b class="lo">● menos de ${CONFIG.STG_LOW}</b>` +
+      `<b class="mid">● ${CONFIG.STG_LOW} a ${CONFIG.STG_HIGH}</b><b class="hi">● más de ${CONFIG.STG_HIGH}</b></div>` +
+      `<div class="obp-sub">Actualizado ${fmtHM(new Date(st.updated))} vía ${esc(st.source)}${ageMin(st.updated) > stgStaleMin() ? ' · ⚠ dato viejo' : ''} · clic en un número para abrir el STG en Tantei</div>`;
+    // Solo se re-dibuja si cambió algo, y se conserva la posición del desplazamiento
+    if (html !== S.stgHtml) {
+      const top = scr.scrollTop;
+      scr.innerHTML = html;
+      scr.scrollTop = top;
+      S.stgHtml = html;
+    }
+    if (box.innerHTML !== foot) box.innerHTML = foot;
+  }
+
+  function renderStgList() {
+    const box = S.panel && S.panel.querySelector('#obp-stglist');
+    if (!box) return;
+    const base = n => CONFIG.DESTINATIONS[n] || [];
+    box.innerHTML = CONFIG.SITES.map(n => `<div class="obp-stgn"><b>${n}</b> ` +
+      (destList(n).map(d => `<span class="obp-stgc${base(n).includes(d) ? '' : ' new'}" title="${base(n).includes(d) ? 'Del script' : 'Agregado desde el panel'}">${esc(d)}` +
+        `<button data-a="stgdel" data-n="${n}" data-d="${esc(d)}" title="Quitar STG-${esc(d)} de ${n}">✕</button></span>`).join('') || '<i>sin Stages</i>') +
+      `</div>`).join('') +
+      CONFIG.SITES.map(n => (P.stgDel && P.stgDel[n] && P.stgDel[n].length
+        ? `<div class="obp-sub">Quitados de ${n}: ${P.stgDel[n].map(esc).join(', ')}</div>` : '')).join('');
+  }
+
+  function stgAdd() {
+    const inp = S.panel.querySelector('#obp-stgnew');
+    const code = (inp.value || '').trim().toUpperCase().replace(/^STG-/, '');
+    const sel = S.panel.querySelector('#obp-stgnode').value;
+    if (!/^[A-Z0-9]{3,6}$/.test(code)) { toast('Código no válido: usa de 3 a 6 letras o números (p. ej. SXX9)'); return; }
+    const nodes = sel === '*' ? CONFIG.SITES.slice() : [sel];
+    const already = nodes.filter(n => destList(n).includes(code));
+    if (already.length === nodes.length) { toast(`STG-${code} ya está en ${already.join(' y ')}`); return; }
+    P.stgAdd = P.stgAdd || {}; P.stgDel = P.stgDel || {};
+    nodes.forEach(n => {
+      P.stgDel[n] = (P.stgDel[n] || []).filter(d => d !== code);
+      if (!(CONFIG.DESTINATIONS[n] || []).includes(code) && !(P.stgAdd[n] || []).includes(code)) {
+        P.stgAdd[n] = (P.stgAdd[n] || []).concat(code);
+      }
+    });
+    savePrefs();          // primero guardar (la lista se lee del almacenamiento compartido)…
+    resetDestCache();     // …y luego recalcularla
+    const added = nodes.filter(n => destList(n).includes(code) && !already.includes(n));
+    inp.value = '';
+    renderStgList();
+    S.stgHtml = '';
+    renderStages();
+    BUG.info('stg', `Stage agregado desde el panel: STG-${code} (${added.join(', ')})`);
+    toast(`📦 STG-${code} agregado en ${added.join(' y ')} · se consulta en la próxima actualización`);
+    refreshStages('directa', true).then(schedule);   // respeta el límite de 1 min y la pausa por 429
+  }
+
+  function stgDel(n, d) {
+    if (!n || !d) return;
+    if (!confirm(`¿Quitar STG-${d} de ${n}?`)) return;
+    P.stgAdd = P.stgAdd || {}; P.stgDel = P.stgDel || {};
+    P.stgAdd[n] = (P.stgAdd[n] || []).filter(x => x !== d);
+    if ((CONFIG.DESTINATIONS[n] || []).includes(d) && !(P.stgDel[n] || []).includes(d)) P.stgDel[n] = (P.stgDel[n] || []).concat(d);
+    savePrefs();
+    resetDestCache();
+    renderStgList();
+    S.stgHtml = '';
+    renderStages();
+    BUG.info('stg', `Stage quitado desde el panel: STG-${d} (${n})`);
+    toast(`STG-${d} quitado de ${n}`);
   }
 
   function renderRemote() {
@@ -1803,8 +2116,9 @@
       strip.classList.add('on');
     } else if (r) {
       const now = Date.now();
-      const act = r.units.filter(u => !u.done && u.cpt != null)
-        .map(u => Object.assign({}, u, { min: (u.cpt - now) / 60000 })).sort((a, b) => a.min - b.min);
+      const lt = u => (u.lim != null ? u.lim : u.cpt);
+      const act = r.units.filter(u => !u.done && lt(u) != null)
+        .map(u => Object.assign({}, u, { min: (lt(u) - now) / 60000 })).sort((a, b) => a.min - b.min);
       const nOver = act.filter(u => u.min < 0).length;
       const nRed = act.filter(u => u.min >= 0 && u.min < CONFIG.RED_MAX).length;
       const nRlb = act.filter(u => u.rlb).length;
@@ -1925,6 +2239,11 @@
         P.snoozeUntil = v.snoozeUntil || 0;
         P.bgReloadMin = v.bgReloadMin || 0;
         if (v.stgMin !== undefined) P.stgMin = v.stgMin;
+        if (v.limitMode && v.limitMode !== P.limitMode) { P.limitMode = v.limitMode; S.snapSig = ''; schedule(); }
+        P.stgAdd = v.stgAdd || {};
+        P.stgDel = v.stgDel || {};
+        resetDestCache();
+        renderStgList();
         applyPanelPrefs();
       }));
       GM_addValueChangeListener(K.token, (name, oldV, newV, remote) => {
@@ -2141,7 +2460,7 @@
         <div class="bad"><b>${R.late}</b><span>Tarde</span></div>
         <div class="${R.pct === null ? '' : R.pct >= 95 ? 'ok' : R.pct >= 85 ? 'mid' : 'bad'}"><b>${R.pct === null ? '–' : R.pct + '%'}</b><span>% a tiempo</span></div>
       </div>
-      <div class="obp-sub">${R.cur ? `Turno en curso · quedan ${fmtDiff(left)}` : 'Turno cerrado'}` +
+      <div class="obp-sub">${R.cur ? `Turno en curso · quedan ${fmtDiff(left)}` : 'Turno cerrado'} · a tiempo = ADT contra CPT` +
       `${R.inf ? ` · ${R.inf} detectadas al salir de la tabla` : ''}${R.noadt ? ` · ${R.noadt} sin hora exacta (no cuentan en %)` : ''}${R.multi ? ` · ${R.multi} multi-picking` : ''}</div>`;
     const maxH = Math.max(1, ...R.byHour.map(h => h.n));
     html += `<div class="obp-h">Salidas por hora</div><table class="obp-st obp-dh"><tr><th>Hora</th><th>Salidas</th><th>Tarde</th><th></th></tr>` +
@@ -2206,6 +2525,45 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     toast('📊 Excel descargado');
   }
+
+  const SDT_CSS = `
+    td.sspcpt-sdtcell { outline:2px solid #ff6f00 !important; outline-offset:-2px; font-weight:700 !important; }
+    tr.sspcpt-rlb td.sspcpt-sdtcell { outline-color:#ffd54f !important; }
+    .sspcpt-badge.b-bysdt { box-shadow:inset 0 0 0 2px #ff6f00; }
+    td.sspcpt-sdtcell.wait { outline-style:dashed !important; font-weight:600 !important; }
+    .sspcpt-badge.b-sdtwait { background:#fff3e0 !important; color:#8a4b00 !important; border:1px dashed #ff6f00; }
+    .obp-sdtcard { display:none; margin:-4px 0 10px; padding:6px 9px; border-radius:8px; cursor:pointer;
+      background:#fff3e0; color:#8a4b00; border:1px solid #ffcc80; font-size:11px; font-weight:600; }
+    .obp-sdtcard.on { display:block; }
+    .obp-sdtcard:hover { background:#ffe8c7; }
+  `;
+
+  const STG_CSS = `
+    .obp-stgtools { display:flex; gap:6px; margin-bottom:4px; }
+    .obp-stgtools input { flex:1; min-width:0; border:1px solid #cbd5e1; border-radius:7px; padding:5px 8px;
+      font:12px 'Segoe UI',Arial,sans-serif; color:#1e293b; background:#fff; }
+    .obp-stgtools input:focus, #obp-stgnew:focus { outline:2px solid #ff9900; outline-offset:-1px; border-color:#ff9900; }
+    .obp-stgscroll { max-height:250px; overflow:auto; border:1px solid #eef2f7; border-radius:8px; margin-top:4px;
+      overscroll-behavior:contain; scrollbar-width:thin; }
+    .obp-stgscroll .obp-st th { top:0; z-index:1; }
+    .obp-stgscroll .obp-st tfoot td { position:sticky; bottom:0; background:#f8fafc; border-top:2px solid #232f3e; font-weight:700; }
+    .obp-stgscroll::-webkit-scrollbar { width:7px; }
+    .obp-stgscroll::-webkit-scrollbar-thumb { background:#cbd5e1; border-radius:4px; }
+    .obp-st td.pend a { color:#94a3b8 !important; }
+    .obp-st td.obp-empty { color:#94a3b8; font-weight:500; padding:12px; text-align:center !important; }
+    .obp-stgadd { margin-top:8px; border-top:1px solid #eef2f7; padding-top:6px; }
+    .obp-stgadd summary { cursor:pointer; font-weight:600; color:#475569; font-size:11.5px; padding:3px 0; }
+    .obp-stgform { display:flex; gap:5px; margin:6px 0 2px; }
+    #obp-stgnew { flex:1; min-width:0; border:1px solid #cbd5e1; border-radius:7px; padding:5px 8px; text-transform:uppercase;
+      font:12px 'Segoe UI',Arial,sans-serif; }
+    .obp-stgn { margin-top:6px; line-height:1.9; }
+    .obp-stgn b { display:inline-block; min-width:38px; color:#334155; }
+    .obp-stgc { display:inline-flex; align-items:center; gap:2px; margin:0 3px 3px 0; padding:0 2px 0 7px; border-radius:9px;
+      background:#f1f5f9; border:1px solid #e2e8f0; font-size:10.5px; font-weight:600; color:#334155; }
+    .obp-stgc.new { background:#fff4e5; border-color:#ffcc80; }
+    .obp-stgc button { border:none; background:transparent; color:#94a3b8; cursor:pointer; font-size:10px; padding:0 4px; line-height:16px; }
+    .obp-stgc button:hover { color:#dc2626; }
+  `;
 
   const DEP_CSS = `
     .obp-tabs button { padding:6px 2px; font-size:11px; }
