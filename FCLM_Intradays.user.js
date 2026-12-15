@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         FCLM Intradays
 // @namespace    http://tampermonkey.net/
-// @version      3.8
+// @version      3.9
 // @description  Intraday shift buttons + Node switcher (TLC1 / QYY7) — Smart URL navigation
 // @author       Datonat / refactored by Quick
+// @match        https://fclm-portal-iad.iad.proxy.amazon.com/*
 // @match        https://fclm-portal.amazon.com/*
-// @icon         https://fclm-portal.amazon.com/resources/images/icon.jpg
+// @icon         https://fclm-portal-iad.iad.proxy.amazon.com/resources/images/icon.jpg
 // @grant        none
 // @noframes
 // @homepageURL  https://github.com/datona44/Tamper-Monkis
@@ -15,6 +16,11 @@
 // ==/UserScript==
 
 /*
+ * CHANGELOG v3.9
+ *  - Nuevo dominio de FCLM: fclm-portal-iad.iad.proxy.amazon.com.
+ *    Se mantiene fclm-portal.amazon.com mientras dura la transición
+ *    (quitar esa línea @match cuando el dominio viejo deje de usarse).
+ *
  * CHANGELOG v3.8
  *  - Auto-actualización desde GitHub (datona44/Tamper-Monkis, rama main).
  *    Para publicar una nueva versión: sube el archivo y AUMENTA @version.
@@ -1394,7 +1400,7 @@
                 updateBannerToggleBtn();
                 setInterval(refreshToolbarState, 60 * 1000);
 
-                console.log('[FCLM Intradays] v3.8 toolbar initialized.');
+                console.log('[FCLM Intradays] v3.9 toolbar initialized.');
             } catch (err) {
                 console.error('[FCLM Intradays] Init error:', err);
             }
