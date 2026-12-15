@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GTDR - Detector de defectos duplicados (mismo AA)
 // @namespace    tlc1-gtdr-tools
-// @version      1.9.0
+// @version      1.9.1
 // @description  Recopila los defectos del dashboard GTDR, detecta reportes duplicados del mismo AA y exporta CSV/JSON para el dashboard.
 // @match        https://www.amazonlogistics.com/gtdr/*
 // @run-at       document-start
@@ -17,6 +17,7 @@
 // @noframes
 // Para la entrega al dashboard de Harmony: agregar aquí una línea @match con la URL del dashboard cuando exista.
 // ==/UserScript==
+// CHANGELOG v1.9.1: Botón "Escanear" con nota de cómo funciona · aviso de defectos nuevos · buscar un VRID o login en el historial · copiar la disputa desde la tarjeta de GTDR · decisiones de duplicado compartidas con el dashboard.
 // CHANGELOG v1.9.0: Escaneo automático por la API de GTDR (QYY7 y TLC1, 3 vistas, en segundos) · estado de la disputa y días para vencer · entrega de datos al dashboard de Harmony · las fotos se suman, ya no se reemplazan.
 // CHANGELOG v1.8.6: Actualización desde GitHub con banner · empate por causa del comentario · autoasignados por recapturar en "Nuestros" · aviso azul si se disputó el reporte más antiguo.
 // CHANGELOG v1.8.5: Pestaña "Nuestros": autoasignados, reportados a otros sitios y duplicados de nuestros AA.
@@ -69,7 +70,7 @@
   // 1. CONFIGURACIÓN (ajusta aquí si la página cambia)
   // =====================================================================
   // 1.8.6: actualización en línea (GitHub)
-  const VERSION = '1.9.0';
+  const VERSION = '1.9.1';
   const UPDATE_URL = 'https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/gtdr_detector_duplicados.user.js';
   const UPDATE_CHECK_MIN = 30;                               // revisar GitHub como máximo cada 30 min
 
@@ -315,7 +316,7 @@
         ? Math.abs((parseFecha(prev[c]) || 0) - (parseFecha(r[c]) || 0)) > 2000 : norm(prev[c]) !== norm(r[c])));
       if (dif.length) {
         const txt = dif.map(c => c + ': "' + String(prev[c]).slice(0, 40) + '" -> "' + String(r[c]).slice(0, 40) + '"').join('; ');
-        discrepancia = (fuente === 'manual' ? 'Corregido en captura manual: ' : fuente === 'api' ? 'Corregido por la API de GTDR: ' : '') + txt;
+        discrepancia = (fuente === 'manual' ? 'Corregido en captura manual: ' : fuente === 'api' ? 'Corregido por GTDR: ' : '') + txt;
       } else if (fuente === 'manual' || fuente === 'api') discrepancia = '';
     }
     const fuenteNueva = prev.fuente && prev.fuente !== fuente ? [...new Set((prev.fuente + '+' + fuente).split('+'))].join('+') : fuente;
@@ -384,7 +385,7 @@
       comentario: d.defectDescription || '',
       fotos: [...fotosDef, fotoCarga].filter(Boolean).map(f => CFG.api.fotoBase + f),
       idFotoDefecto: fotosDef.map(uuidDe).find(Boolean) || '', idFotoCarga: uuidDe(fotoCarga),
-      verificado: true, estadoCaptura: 'OK (API de GTDR)',
+      verificado: true, estadoCaptura: 'OK (lectura directa de GTDR)',
       vista: segUrl + ' | API ' + sitioConsulta, vistas: [nombreVista],
       vence: d.expirationTime ? new Date(d.expirationTime).toISOString() : '',
       estadoApi: estApi, vistoApi: ahoraIso, sitioConsulta, posLista: pos + 1, vecesEnLista: 1,
@@ -468,6 +469,12 @@
         if (completos.has((rec.sitioConsulta || '') + '|' + rec.estadoApi)) rec.ausenteApi = ahoraIso;
       });
       guardar();
+      // 1.9.1: aviso de defectos nuevos (no en el primer escaneo de un navegador vacío)
+      if (antes.size && nuevos.length) {
+        const pend = listaNuevos();
+        nuevos.forEach(k => { if (!pend.some(x => x.k === k)) pend.push({ k, ts: ahoraIso }); });
+        GM_setValue('gtdr_nuevos', JSON.stringify(pend.slice(-100)));
+      }
       info = { ts: ahoraIso, ms: Date.now() - t0, resumen, errores, total: vistos.size, nuevos: nuevos.length, origen: origen || 'manual' };
       GM_setValue('gtdr_api_ultimo', JSON.stringify(info));
     } finally {
@@ -501,12 +508,12 @@
   function ultimoApi() { try { return JSON.parse(GM_getValue('gtdr_api_ultimo', '') || 'null'); } catch (e) { return null; } }
   async function escanearApiConAviso(origen) {
     if (escaneandoApi) return;
-    if (origen !== 'auto') estado('Leyendo GTDR por la API…', 'info');
+    if (origen !== 'auto') estado('Escaneando GTDR…', 'info');
     let info = null;
-    try { info = await escanearApi(origen); } catch (e) { estado('⚠ No se pudo leer la API de GTDR: ' + e.message, 'aviso'); return; }
+    try { info = await escanearApi(origen); } catch (e) { estado('⚠ No se pudo leer GTDR: ' + e.message + '. Puedes usar el escaneo con clics.', 'aviso'); return; }
     if (!info) return;
-    if (info.errores.length) estado('⚠ Escaneo por API incompleto: ' + info.errores.join(' · '), 'aviso');
-    else estado(`Listo: ${info.total} defectos leídos por la API en ${(info.ms / 1000).toFixed(1)} s` + (info.nuevos ? ` (${info.nuevos} nuevos)` : '') + '.', 'ok');
+    if (info.errores.length) estado('⚠ Escaneo incompleto: ' + info.errores.join(' · '), 'aviso');
+    else estado(`Listo: ${info.total} defectos leídos de GTDR en ${(info.ms / 1000).toFixed(1)} s` + (info.nuevos ? ` (${info.nuevos} nuevos)` : '') + '.', 'ok');
     programarRender();
   }
   let autoApiIniciado = false;
@@ -547,20 +554,30 @@
       let filas;
       try { filas = filasParaDashboard(); } catch (e) { console.warn('[GTDR-dup] No se pudieron preparar los datos para el dashboard:', e); return; }
       enviadas = filas.length;
-      const detail = JSON.stringify({ source: 'gtdr-tm', version: VERSION, exportedAt: new Date().toISOString(), ultimoEscaneoApi: (ultimoApi() || {}).ts || '', rows: filas });
+      const detail = JSON.stringify({ source: 'gtdr-tm', version: VERSION, exportedAt: new Date().toISOString(), ultimoEscaneoApi: (ultimoApi() || {}).ts || '', rows: filas,
+        decisiones: decisionesParaDashboard() });
       document.dispatchEvent(new CustomEvent('gtdr:import', { detail }));
     };
     document.addEventListener('gtdr:import:result', ev => {
       let d = {};
       try { d = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : (ev.detail || {}); } catch (e) { d = {}; }
       respondido = true;
+      // 1.9.1: el dashboard puede devolver sus decisiones en la misma respuesta
+      const nDec = aplicarDecisiones(d.decisiones);
       const res = { ts: new Date().toISOString(), host: location.host, enviados: enviadas, recibidos: d.received, nuevos: d.inserted, actualizados: d.updated, errores: (d.errors || []).length };
       GM_setValue('gtdr_puente_ultimo', JSON.stringify(res));
       const ok = !res.errores;
-      avisoPuente('GTDR → dashboard: ' + (d.received != null ? d.received : enviadas) + ' registros' + (d.inserted != null ? ` (${d.inserted} nuevos, ${d.updated || 0} actualizados)` : '') + (ok ? '.' : ` · ${res.errores} con error.`), ok);
+      avisoPuente('GTDR → dashboard: ' + (d.received != null ? d.received : enviadas) + ' registros' + (d.inserted != null ? ` (${d.inserted} nuevos, ${d.updated || 0} actualizados)` : '') + (nDec ? ` · ${nDec} decisión(es) recibidas` : '') + (ok ? '.' : ` · ${res.errores} con error.`), ok);
     });
     // La página puede pedir los datos cuando su receptor esté listo
     const pedir = () => { respondido = false; intentos = 0; enviar(); };
+    // 1.9.1: decisiones tomadas en el dashboard (detail = texto JSON {"decisiones":[{firma, estado, fecha, por}]})
+    document.addEventListener('gtdr:decisions', ev => {
+      let d = {};
+      try { d = typeof ev.detail === 'string' ? JSON.parse(ev.detail) : (ev.detail || {}); } catch (e) { d = {}; }
+      const n = aplicarDecisiones(d.decisiones);
+      if (n) avisoPuente('Dashboard → GTDR: ' + n + ' decisión(es) de duplicado actualizadas.', true);
+    });
     document.addEventListener('gtdr:ready', pedir);
     document.addEventListener('gtdr:request', pedir);
     const ciclo = () => {
@@ -571,6 +588,55 @@
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(ciclo, 1500));
     else setTimeout(ciclo, 1500);
+  }
+
+
+  // =====================================================================
+  // 3d. HERRAMIENTAS 1.9.1: defectos nuevos, búsqueda en el historial y decisiones compartidas
+  // =====================================================================
+  function listaNuevos() { try { return JSON.parse(GM_getValue('gtdr_nuevos', '[]')) || []; } catch (e) { return []; } }
+  const fechaTxt = r => { const ts = r.ts || parseFecha(r.fecha); return ts ? new Date(ts).toLocaleString('es-MX', { timeZone: 'America/Mexico_City', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : (r.fecha || ''); };
+
+  // Busca por VRID, ISAID o login en TODO lo guardado (también lo que GTDR ya borró)
+  function buscarHistorial(q) {
+    const n = norm(q).replace(/@amazon\.com$/, '');
+    if (n.length < 3) return [];
+    const base = (ultimo && ultimo.recs) || Object.values(DB);
+    return base.filter(r => norm(r.vrid).includes(n) || normAA(r.aa).includes(n) || normAA(r.disputadoPor).includes(n))
+      .sort((a, b) => (b.ts || parseFecha(b.fecha) || 0) - (a.ts || parseFecha(a.fecha) || 0));
+  }
+  function htmlBusqueda(q) {
+    const res = buscarHistorial(q);
+    if (norm(q).length < 3) return '<p class="muted">Escribe al menos 3 caracteres.</p>';
+    if (!res.length) return '<p class="muted">No hay registros guardados con "' + esc(q) + '".</p>';
+    const enGtdr = r => r.ausenteApi || (r.vence && Date.parse(r.vence) < Date.now()) ? '<span class="badge s-BAJA">Ya no está en GTDR</span>' : r.estadoApi ? '<span class="badge c-ALTA">En GTDR</span>' : '';
+    return `<p class="muted">${res.length} registro(s)${res.length > 25 ? ', se muestran 25' : ''}.</p><ul class="lista">` + res.slice(0, 25).map(r => `<li>
+      <b>${esc(r.vrid || '?')}</b>${r.tipoId === 'ISAID' ? ' (ISAID)' : ''} · ${esc([r.tipo, r.subtipo].filter(Boolean).join(' · '))} ${enGtdr(r)}<br>
+      <span class="det">${esc(fechaTxt(r))} · ${esc(normAA(r.aa))} · ${esc(r.sitio || '')}${r.sitioLiberacion ? ' ← ' + esc(r.sitioLiberacion) : ''} · ${esc(r.categoria || '')}</span>
+      ${r.comentario ? `<br><span class="det">"${esc(String(r.comentario).slice(0, 140))}"</span>` : ''}
+      ${r.disputadoPor ? `<br><span class="det disp">⚑ ${esc(normAA(r.disputadoPor))}: ${esc(r.comentarioDisputa || r.motivoDisputa || '')}</span>` : r.disputaAnterior ? `<br><span class="det">Disputa anterior: ${esc(r.disputaAnterior)}</span>` : ''}
+      ${r.estadoDisputa ? `<br><span class="det">${esc(r.estadoDisputa)}</span>` : ''}
+      ${r.grupos && r.grupos.length ? `<br><span class="det">Grupo ${esc(r.grupos.join(', '))} · ${esc(r.accion || '')}</span>` : ''}</li>`).join('') + '</ul>';
+  }
+
+  // Decisiones de duplicado compartidas con el dashboard: gana la más reciente
+  function decisionesParaDashboard() {
+    const porFirma = new Map(((ultimo && ultimo.grupos) || detectar().grupos).map(g => [g.firma, g]));
+    return Object.entries(DEC).map(([firma, d]) => ({ firma, claves: firma.split('||'), estado: d.estado, fecha: d.fecha || '', origen: d.origen || 'script',
+      grupo: porFirma.has(firma) ? porFirma.get(firma).regla.split(' ')[0] : '' }));
+  }
+  function aplicarDecisiones(lista) {
+    let n = 0;
+    (Array.isArray(lista) ? lista : []).forEach(d => {
+      if (!d || typeof d.firma !== 'string' || !/^(confirmado|descartado|pendiente)$/.test(d.estado || '')) return;
+      const firma = d.firma.split('||').filter(Boolean).sort().join('||');
+      const actual = DEC[firma];
+      if (actual && String(actual.fecha || '') >= String(d.fecha || '')) return;
+      DEC[firma] = { estado: d.estado, fecha: String(d.fecha || new Date().toISOString()), origen: 'dashboard' + (d.por ? ' (' + String(d.por).slice(0, 40) + ')' : '') };
+      n++;
+    });
+    if (n) guardarDec();
+    return n;
   }
 
   // =====================================================================
@@ -1261,7 +1327,7 @@
       }
       const id = 'G' + (grupos.length + 1);
       // Barrera humana: nada pasa a "Disputar" hasta que una persona confirme el grupo
-      const dec = DEC[firmaG] ? DEC[firmaG].estado : '';
+      const dec = DEC[firmaG] && DEC[firmaG].estado !== 'pendiente' ? DEC[firmaG].estado : ''; // 1.9.1: 'pendiente' = se deshizo
       // Barrera 1.8.0: reportes del grupo que YA tienen una disputa en GTDR
       const disp = orden.filter(yaDisputado);
       const resto = orden.filter(r => !yaDisputado(r));
@@ -1672,6 +1738,10 @@
     .gtdr-marca-AUD{box-shadow:inset 0 0 0 4px #0073bb !important}
     [data-gtdr-label]::before{content:attr(data-gtdr-label);display:block;font:bold 12px/1.6 Arial,sans-serif;color:#fff;background:#b0251a;
       padding:1px 8px;border-radius:4px;margin-bottom:4px;width:max-content;max-width:100%}
+    [data-gtdr-tono="NUEVO"]::before{background:#1d8102}
+    .gtdr-card-acc{margin-top:6px}
+    .gtdr-card-btn{font:bold 12px/1.4 Arial,sans-serif;background:#ff9900;color:#232f3e;border:1px solid #c45500;border-radius:4px;padding:3px 8px;cursor:pointer}
+    .gtdr-card-btn:hover,.gtdr-card-btn:focus{background:#ec7211;outline:2px solid #232f3e}
     [data-gtdr-tono="MEDIA"]::before{background:#8a3b00}
     [data-gtdr-tono="BAJA"]::before{background:#3b4450}
     [data-gtdr-tono="AUD"]::before{background:#0073bb}
@@ -1874,6 +1944,13 @@
         <div role="tabpanel" id="gtdr-p-prop" aria-labelledby="gtdr-t-prop" hidden></div>
 
         <div role="tabpanel" id="gtdr-p-herr" aria-labelledby="gtdr-t-herr" hidden>
+          <h3>Buscar en el historial</h3>
+          <div class="campo">
+            <label for="gtdr-buscar">VRID, ISAID o login</label>
+            <input id="gtdr-buscar" type="search" placeholder="111CBW3V9 o hoduarte" autocomplete="off" aria-describedby="gtdr-buscar-ayuda">
+            <span class="muted" id="gtdr-buscar-ayuda">Incluye los defectos que GTDR ya borró (a los 14 días).</span>
+          </div>
+          <div id="gtdr-buscar-out" aria-live="polite"></div>
           <h3>Exportar</h3>
           <div class="herr">
             <button class="b prim" data-accion="csv">Exportar CSV</button><span>4 columnas: fecha, VRID, login y causa. Solo datos confiables.</span>
@@ -1906,6 +1983,13 @@
       </div>`;
     document.body.appendChild(panel);
     iniciarActualizaciones();
+
+    // 1.9.1: búsqueda en el historial
+    const inpBuscar = panel.querySelector('#gtdr-buscar'), outBuscar = panel.querySelector('#gtdr-buscar-out');
+    let tBuscar = null;
+    const hacerBusqueda = () => { outBuscar.innerHTML = inpBuscar.value.trim() ? htmlBusqueda(inpBuscar.value.trim()) : ''; };
+    inpBuscar.addEventListener('input', () => { clearTimeout(tBuscar); tBuscar = setTimeout(hacerBusqueda, 250); });
+    inpBuscar.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); hacerBusqueda(); } });
 
     // Sitio
     const inpSitio = panel.querySelector('#gtdr-sitio');
@@ -1950,6 +2034,7 @@
       const acc = b.dataset.accion;
       if (acc === 'ir') elegirTab(b.dataset.tab, true);
       else if (acc === 'api-scan') escanearApiConAviso('manual');
+      else if (acc === 'nuevos-ok') { GM_setValue('gtdr_nuevos', '[]'); render(); estado('Listo. Los defectos nuevos quedaron como vistos.', 'ok'); }
       else if (acc === 'scan-all') iniciarEscaneo(true);
       else if (acc === 'scan-vis') iniciarEscaneo(false);
       else if (acc === 'csv') { exportarCSVSimple(); exportadoN = Object.keys(DB).length; render(); }
@@ -1973,8 +2058,8 @@
       else if (acc === 'dec') {
         const g = ultimo.grupos[+b.dataset.g];
         if (!g || !g.firma) return;
-        if (b.dataset.dec === 'reset') delete DEC[g.firma];
-        else DEC[g.firma] = { estado: b.dataset.dec, fecha: new Date().toISOString() };
+        // 1.9.1: deshacer también se guarda con fecha, para que el dashboard reciba el cambio
+        DEC[g.firma] = { estado: b.dataset.dec === 'reset' ? 'pendiente' : b.dataset.dec, fecha: new Date().toISOString(), origen: 'script' };
         guardarDec(); render();
         estado(b.dataset.dec === 'confirmado' ? `${g.id} confirmado como duplicado. Ya puedes copiar el texto de disputa.`
           : b.dataset.dec === 'descartado' ? `${g.id} descartado: no se disputará.` : `${g.id} regresó a "Por revisar".`,
@@ -2117,7 +2202,16 @@
       if (!sevPorVrid[k] || PESO[r.severidad] > PESO[sevPorVrid[k]]) sevPorVrid[k] = r.severidad;
     });
     const audSet = new Set(AUD.map(k => DB[k]).filter(Boolean).map(r => [norm(r.vrid), norm(r.tipo), norm(r.sitio)].join('|')));
+    // 1.9.1: defectos nuevos desde la última visita y reportes que se pueden disputar desde la tarjeta
+    const nuevoSet = new Set(listaNuevos().map(x => DB[x.k]).filter(Boolean).map(r => norm(r.vrid) + '|' + norm(r.tipo)));
+    const dispMap = new Map();
+    (ultimo.grupos || []).forEach(g => {
+      if (!g.firma || g.decision === 'descartado' || g.decision === 'disputado' || g.todoDisputado) return;
+      const resto = g.recs.filter(r => !yaDisputado(r));
+      resto.slice(1).forEach(r => { if (r.direccion === 'Inbound') return; const k = norm(r.vrid) + '|' + norm(r.tipo); (dispMap.get(k) || dispMap.set(k, []).get(k)).push({ g, r }); });
+    });
     obtenerTarjetas().forEach(c => {
+      tarjetaAccion(c, dispMap.get(norm(leerTarjeta(c).vrid) + '|' + norm(leerTarjeta(c).tipo)));
       c.classList.remove('gtdr-marca-ALTA', 'gtdr-marca-MEDIA', 'gtdr-marca-BAJA', 'gtdr-marca-AUD');
       c.removeAttribute('data-gtdr-label'); c.removeAttribute('data-gtdr-tono');
       const t = leerTarjeta(c);
@@ -2148,8 +2242,43 @@
         label = '🔍 Auditar: da clic aquí' + (label ? ' · ' + label : '');
         tono = 'AUD';
       }
+      if (nuevoSet.has(norm(t.vrid) + '|' + norm(t.tipo))) { label = '🆕 Nuevo' + (label ? ' · ' + label : ''); tono = tono || 'NUEVO'; }
       if (label) { c.setAttribute('data-gtdr-label', label); c.setAttribute('data-gtdr-tono', tono); c.title = 'GTDR: ' + label; }
     });
+  }
+
+  // 1.9.1: botón dentro de la tarjeta de GTDR para copiar el texto de la disputa (y confirmar el duplicado)
+  const horaCorta = r => { const ts = r.ts || parseFecha(r.fecha); return ts ? new Date(ts).toLocaleTimeString('es-MX', { timeZone: 'America/Mexico_City', hour: '2-digit', minute: '2-digit' }) : ''; };
+  function tarjetaAccion(card, items) {
+    const prev = card.querySelector(':scope > .gtdr-card-acc');
+    const it = items && items[0];
+    const id = it ? it.g.firma + '#' + it.r._k + '#' + (it.g.decision || '') + '#' + items.length : '';
+    if (prev && prev.dataset.id === id) return;     // sin cambios: no tocar la página (evita ciclos con el observador)
+    if (prev) prev.remove();
+    if (!it) return;
+    const caja = document.createElement('div');
+    caja.className = 'gtdr-card-acc';
+    caja.dataset.id = id;
+    const varios = items.length > 1 || it.g.recs.filter(r => norm(r.vrid) === norm(it.r.vrid) && norm(r.tipo) === norm(it.r.tipo)).length > 1;
+    const cuando = varios ? ' del reporte de las ' + horaCorta(it.r) : '';
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'gtdr-card-btn';
+    b.textContent = (it.g.decision === 'confirmado' ? '📋 Copiar disputa' : '✓ Es duplicado · copiar disputa') + cuando;
+    b.title = 'Duplicado de ' + it.g.recs.filter(r => !yaDisputado(r))[0].vrid + ' (' + it.g.id + ' ' + it.g.regla.split(' ')[0] + '). Copia el texto; tú haces la disputa en GTDR.';
+    const parar = e => { e.stopPropagation(); };
+    ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(t => b.addEventListener(t, parar));
+    b.addEventListener('click', async e => {
+      e.preventDefault(); e.stopPropagation();
+      const g = (ultimo.grupos || []).find(x => x.firma === it.g.firma);
+      if (!g) { estado('Ese grupo cambió. Vuelve a escanear.', 'aviso'); return; }
+      if (g.decision !== 'confirmado') { DEC[g.firma] = { estado: 'confirmado', fecha: new Date().toISOString(), origen: 'script' }; guardarDec(); }
+      const ok = await copiar(textoDisputa(g));
+      render();
+      estado(ok ? `${g.id} confirmado como duplicado y texto copiado. Pégalo en la disputa de esta tarjeta${cuando}.` : 'No se pudo copiar el texto. Usa el botón en la pestaña Duplicados.', ok ? 'ok' : 'aviso');
+    });
+    caja.appendChild(b);
+    card.appendChild(caja);
   }
 
   function grupoHtml(g, gi) {
@@ -2257,7 +2386,7 @@
 
     // ---- Pasos ----
     const p1 = !!sitio, p2 = recs.length > 0, p3 = p2 && !pendG.length && !nBaja && !audPend.length, p4 = p3 && exportadoN === todosRecs.length;
-    const pasos = [['Leer GTDR', p2], ['Revisar', p3], ['Exportar', p4]]; // 1.9.0: el sitio ya no es un paso (la API lee QYY7 y TLC1)
+    const pasos = [['Leer GTDR', p2], ['Revisar', p3], ['Exportar', p4]]; // 1.9.0: el sitio ya no es un paso (el escaneo lee QYY7 y TLC1)
     const actual = pasos.findIndex(x => !x[1]);
     panel.querySelector('#gtdr-pasos').innerHTML = pasos.map(([t, ok], i) =>
       `<li class="${ok ? 'hecho' : i === actual ? 'actual' : ''}">${ok ? '✓' : i + 1}. ${t}<span class="sr">${ok ? ' (hecho)' : i === actual ? ' (paso actual)' : ''}</span></li>`).join('');
@@ -2268,10 +2397,12 @@
     marcar('cal', nBaja + audPend.length);
     marcar('prop', autoA.length - autoDisp + autoBaja.length + otrosBaja.length);
     const pill = panel.querySelector('#gtdr-pill');
-    pill.hidden = !pendG.length;
-    pill.textContent = pendG.length + ' por revisar';
+    // 1.9.1: los nuevos desde la última visita también salen en el encabezado
+    const nuevosRecs = listaNuevos().map(x => todosRecs.find(r => r._k === x.k)).filter(Boolean);
+    pill.hidden = !pendG.length && !nuevosRecs.length;
+    pill.textContent = [nuevosRecs.length ? '🆕 ' + nuevosRecs.length + ' nuevo(s)' : '', pendG.length ? pendG.length + ' por revisar' : ''].filter(Boolean).join(' · ');
 
-    // ---- Inicio: escaneo por API (1.9.0) ----
+    // ---- Inicio: escaneo (1.9.0) ----
     const apiDin = panel.querySelector('#gtdr-api-din');
     if (apiDin) {
       const u = ultimoApi();
@@ -2284,10 +2415,13 @@
       const dias = r => r.vence ? Math.ceil((Date.parse(r.vence) - Date.now()) / 86400000) : null;
       const pu = (() => { try { return JSON.parse(GM_getValue('gtdr_puente_ultimo', '') || 'null'); } catch (e) { return null; } })();
       apiDin.innerHTML = `
-        <p><b>⚡ Escaneo automático</b><br><span class="muted">Lee QYY7 y TLC1 (Assigned, Disputed y Reported) con la API de GTDR al abrir la página y cada ${CFG.api.cadaMin / 60} h. No necesitas cambiar el sitio.</span></p>
-        <button class="b prim" data-accion="api-scan"${escaneandoApi ? ' disabled' : ''}>${escaneandoApi ? 'Leyendo…' : '⚡ Escanear por API'}</button>
-        ${u ? `<p class="muted">Último: <b>${esc(cuando(u.ts))}</b> (${(u.ms / 1000).toFixed(1)} s, ${esc(u.total)} defectos${u.nuevos ? ', ' + esc(u.nuevos) + ' nuevos' : ''})<br>${porSitio}</p>` : '<p class="muted">Todavía no hay escaneo por API.</p>'}
+        <button class="b prim" data-accion="api-scan"${escaneandoApi ? ' disabled' : ''}>${escaneandoApi ? 'Escaneando…' : 'Escanear'}</button>
+        <p class="muted">Lee los defectos de QYY7 y TLC1 (Assigned, Disputed y Reported) directo de GTDR, con tu sesión. Solo lee: no disputa ni cambia nada. Se actualiza solo al abrir GTDR y cada ${CFG.api.cadaMin / 60} h.</p>
+        ${u ? `<p class="muted">Último: <b>${esc(cuando(u.ts))}</b> (${(u.ms / 1000).toFixed(1)} s, ${esc(u.total)} defectos${u.nuevos ? ', ' + esc(u.nuevos) + ' nuevos' : ''})<br>${porSitio}</p>` : '<p class="muted">Todavía no hay escaneo.</p>'}
         ${u && u.errores && u.errores.length ? `<p class="gtdr-msg gtdr-msg-aviso">⚠ ${u.errores.map(esc).join('<br>')}</p>` : ''}
+        ${nuevosRecs.length ? `<div class="gtdr-msg gtdr-msg-ok"><b>🆕 ${nuevosRecs.length} defecto(s) nuevo(s) desde tu última visita</b><br>${nuevosRecs.slice(0, 6).map(r =>
+          `${esc(r.vrid)} · ${esc(r.tipo)} · ${esc(r.sitio)} · ${esc(normAA(r.aa))} · <b>${esc(r.categoria === 'Contra nosotros' ? (r.estadoDisputa || 'nuevo').split(' · ')[0] : r.categoria)}</b>`).join('<br>')}${nuevosRecs.length > 6 ? '<br>…y ' + (nuevosRecs.length - 6) + ' más' : ''}
+          <br><button class="b" data-accion="nuevos-ok">Entendido</button> <span class="muted">En la página llevan la etiqueta verde "🆕 Nuevo".</span></div>` : ''}
         ${vigentesA.length ? `<p class="gtdr-msg gtdr-msg-aviso"><b>${vigentesA.length} asignado(s) sin disputa.</b> GTDR los borra al vencer:<br>${vigentesA.slice(0, 5).map(r =>
           `${esc(r.vrid)} · ${esc(r.tipo)} · ${esc(normAA(r.aa))} · <b>${dias(r) == null ? 'sin fecha' : dias(r) > 0 ? 'vence en ' + dias(r) + ' d' : 'vencido'}</b>`).join('<br>')}${vigentesA.length > 5 ? '<br>…y ' + (vigentesA.length - 5) + ' más' : ''}</p>` : ''}
         ${pu ? `<p class="muted">Dashboard: último envío ${esc(cuando(pu.ts))}, ${esc(pu.recibidos != null ? pu.recibidos : pu.enviados)} registros${pu.nuevos != null ? ' (' + esc(pu.nuevos) + ' nuevos)' : ''}.</p>` : ''}`;
@@ -2295,7 +2429,7 @@
 
     // ---- Inicio ----
     let sig, btn = '';
-    if (!recs.length) sig = 'Presiona <b>⚡ Escanear por API</b>. Lee QYY7 y TLC1 en unos segundos.';
+    if (!recs.length) sig = 'Presiona <b>Escanear</b>. Lee QYY7 y TLC1 en unos segundos.';
     else if (audPend.length) { sig = `Termina la <b>auditoría</b>: da clic en las ${audPend.length} tarjetas con la etiqueta azul en la página.`; btn = '<button class="b" data-accion="ir" data-tab="cal">Ver auditoría</button>'; }
     else if (nBaja) { sig = `Hay <b>${nBaja} registro(s) no confiables</b>. Vuelve a capturarlos.`; btn = '<button class="b" data-accion="ir" data-tab="cal">Ver cuáles</button>'; }
     else if (pendG.length) { sig = `Revisa <b>${pendG.length} grupo(s)</b> de posibles duplicados.`; btn = '<button class="b" data-accion="ir" data-tab="dup">Revisar duplicados</button>'; }
