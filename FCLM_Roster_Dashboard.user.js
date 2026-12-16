@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FCLM Roster Dashboard (Turnos N/D)
 // @namespace    https://fclm-portal.amazon.com/
-// @version      1.9.0
+// @version      1.10.1
 // @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
 // @author       datonat
 // @match        https://fclm-portal.amazon.com/*
@@ -18,6 +18,8 @@
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @noframes
 // ==/UserScript==
+// CHANGELOG v1.10.1: Cada AA muestra su Badge (en lugar del Employee ID) y se copia con un clic.
+// CHANGELOG v1.10.0: Búsqueda múltiple: pega varios logins / IDs (o una columna de Excel) o carga un .xlsx / .csv y verás exactamente esos AA, con la lista de no encontrados.
 // CHANGELOG v1.9.0: Tiempo extra: calendario por letra, detección automática de letras en descanso y lista de TE confirmado (no shows). Las faltas solo cuentan el HC programado.
 // CHANGELOG v1.8.0: Controles compactos (⚙ Más), barra de filtros activos con Restablecer, agrupar tarjetas y nombre de área en cada grupo copiado (plan Zone RA + CSV).
 // CHANGELOG v1.7.1: Funciona también en las URLs regionales de FCLM (iad / dub / nrt).
@@ -33,7 +35,7 @@
   if (window.top !== window.self) return;
 
   /* ============================== CONFIG ============================== */
-  const VERSION = '1.9.0';
+  const VERSION = '1.10.1';
   const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
   const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
   const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
@@ -424,53 +426,178 @@
   const norm = v => String(v == null ? '' : v).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
   const nameWords = v => norm(v).split(/[\s,.\-]+/).filter(Boolean);
 
+  /* ---------- Búsqueda múltiple (lista pegada / archivo) ---------- */
+  const qkey = v => { let t = norm(v); if (/^\d+(\.\d+)?e\+?\d+$/.test(t)) t = Number(t).toFixed(0); return t.replace(/\.0+$/, ''); };
+  const nameKeys = n => {
+    const p = String(n || '').split(','), a = norm(p[0]).replace(/[^a-z0-9]/g, ''), b = norm(p.slice(1).join(' ')).replace(/[^a-z0-9]/g, '');
+    return b ? [a + b, b + a] : (a ? [a] : []);
+  };
+  function getIdx() {
+    if (D._idx && D._idxTs === D.rosterTs) return D._idx;
+    const m = new Map(), put = (k, e) => { if (k && !m.has(k)) m.set(k, e); };
+    for (const e of D.roster) {
+      put(qkey(e.login), e); put(qkey(e.id), e); put(qkey(e.id).replace(/^0+/, ''), e); put(qkey(e.badge), e);
+      for (const nk of nameKeys(e.name)) put('n:' + nk, e);
+    }
+    D._idx = m; D._idxTs = D.rosterTs;
+    return m;
+  }
+  // Token exacto -> AA (login, Employee ID, badge; con allowName también "Apellido,Nombre" completo)
+  function lookup(tok, allowName) {
+    const k = qkey(tok); if (!k) return null;
+    const idx = getIdx();
+    let e = idx.get(k) || idx.get(k.replace(/^0+/, '')) || (allowName ? idx.get('n:' + k.replace(/[^a-z0-9]/g, '')) : null);
+    if (!e) {
+      const raw = String(tok).trim(), a = D.attMap.get(raw);
+      if (a) e = { id: raw, login: '', name: a.name, mgr: a.mgr, shift: a.shift, type: '', job: '', badge: '', dept: '' };
+    }
+    return e || null;
+  }
+  // Una línea / celda: completa primero (nombre "Apellido,Nombre"), si no, pieza por pieza
+  function matchLine(line) {
+    const e = lookup(line, true); if (e) return { hits: [e], miss: [] };
+    const pcs = line.split(/[,\s]+/).filter(Boolean);
+    if (pcs.length < 2) return { hits: [], miss: [line], single: true };
+    const hits = [], miss = [];
+    for (const pc of pcs) { const x = lookup(pc, false); if (x) hits.push(x); else miss.push(pc); }
+    return { hits, miss, single: false };
+  }
+  const STOP = new Set(['login', 'logins', 'user', 'userid', 'usuario', 'alias', 'nombre', 'name', 'employee', 'empleado', 'manager', 'badge', 'turno', 'shift', 'area', 'id', 'dept', 'puesto', 'estado']);
+  // En archivos solo se reportan como 'no encontrados' las celdas con forma de login (minúsculas) o de Employee ID / badge
+  const plausible = t => (/^[a-z][a-z0-9]{2,11}$/.test(t) && !STOP.has(t)) || /^\d{6,10}$/.test(t);
+  const shortTxt = (v, n) => { v = String(v || ''); return v.length > n ? v.slice(0, n - 1) + '…' : v; };
+
   function searchList() {
-    const words = norm(S.q).split(/[\s,;]+/).filter(Boolean);
-    if (!words.length) return [];
+    const raw = String(S.q || '').trim();
+    if (!raw && !S.qFile) return [];
     const sel = new Set(S.letters.map(l => S.type + l));
     const end = at(S.date, SHIFTS[S.type].end);
-    // Universo: TODO el roster + quien checó y no está en roster (ignora turno, depto, estado y manager)
+    const mk = e => evalEmp(e, D.attMap.get(e.id), end, !sel.has(code2(e)));
+
+    // 1) Modo lista: archivo, o texto con separadores (salto de línea, tab, ; o ,)
+    const listMode = !!S.qFile || /[\r\n\t;,]/.test(raw);
+    const order = [], seenIds = new Set(); let miss = [];
+    const add = e => { if (!seenIds.has(e.id)) { seenIds.add(e.id); order.push(e); } };
+    let useList = false;
+    if (listMode) {
+      const lines = S.qFile ? S.qFile.lines : raw.split(/[\r\n\t;]+/).map(x => x.trim()).filter(Boolean);
+      for (const ln of lines) {
+        const r = matchLine(ln);
+        r.hits.forEach(add);
+        if (!S.qFile) miss.push(...r.miss);
+        else if (r.single) miss.push(...r.miss.filter(plausible));       // en archivos solo celdas que parecen login / ID
+      }
+      useList = !!S.qFile || order.length > 0;
+    } else {
+      // Texto con espacios: es lista si las piezas son logins / IDs exactos
+      const pcs = raw.split(/\s+/).filter(Boolean), hits = pcs.map(pc => lookup(pc, false)), n = hits.filter(Boolean).length;
+      if (n && (n === pcs.length || n >= 2)) { hits.forEach(e => e && add(e)); miss = pcs.filter((pc, k) => !hits[k]); useList = true; }
+    }
+    if (useList) {
+      D.lastSearch = { mode: 'list', miss: [...new Set(miss)], file: S.qFile ? S.qFile.name : '' };
+      return order.map(mk);                                  // en el orden de tu lista
+    }
+
+    // 2) Modo nombre: cada palabra es el INICIO de una palabra del nombre ("dan mart" -> Martinez,Daniel)
+    //    Con una sola palabra también acepta login / ID que empiecen igual ("tata" -> tataleja)
+    D.lastSearch = { mode: 'name', miss: [] };
+    const words = norm(raw).split(/[\s,;]+/).filter(Boolean);
+    if (!words.length) return [];
     const pool = D.roster.slice();
     for (const [id, a] of D.attMap) if (!D.byId.has(id)) pool.push({ id, login: '', name: a.name, mgr: a.mgr, shift: a.shift, type: '', job: '', badge: '', dept: '' });
     const ids = e => [norm(e.login), norm(e.id), norm(e.badge)].filter(Boolean);
-
-    // a) Todas las palabras son login / ID / badge exactos -> esas personas (sirve para pegar varios logins)
-    const exact = new Map();
-    let allExact = true;
-    for (const w of words) {
-      const m = pool.filter(e => ids(e).includes(w));
-      if (!m.length) { allExact = false; break; }
-      for (const e of m) exact.set(e.id, e);
-    }
-    let hits;
-    if (allExact) hits = [...exact.values()];
-    else {
-      // b) Nombre: cada palabra debe ser el INICIO de una palabra del nombre ("dan mart" -> Martinez,Daniel)
-      //    Con una sola palabra también acepta login / ID que empiecen igual ("tata" -> tataleja)
-      hits = pool.filter(e => {
-        const nw = nameWords(e.name);
-        if (words.every(w => nw.some(x => x.startsWith(w)))) return true;
-        return words.length === 1 && ids(e).some(x => x.startsWith(words[0]));
-      });
-    }
-    const rows = hits.map(e => evalEmp(e, D.attMap.get(e.id), end, !sel.has(code2(e))));
+    const hits = pool.filter(e => {
+      const nw = nameWords(e.name);
+      if (words.every(w => nw.some(x => x.startsWith(w)))) return true;
+      return words.length === 1 && ids(e).some(x => x.startsWith(words[0]));
+    });
+    const rows = hits.map(mk);
     const st = S.status; S.status = 'all';
     try { return applyFilters(rows); } finally { S.status = st; }
+  }
+
+  /* ---------- Leer Excel (.xlsx) / CSV / TXT sin librerías ---------- */
+  async function readXlsx(buf) {
+    const u8 = new Uint8Array(buf), dv = new DataView(buf);
+    let eocd = -1;
+    for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw new Error('el archivo no parece un .xlsx válido');
+    const cnt = dv.getUint16(eocd + 10, true); let off = dv.getUint32(eocd + 16, true);
+    const files = {}, td = new TextDecoder();
+    for (let k = 0; k < cnt; k++) {
+      if (dv.getUint32(off, true) !== 0x02014b50) break;
+      const method = dv.getUint16(off + 10, true), csize = dv.getUint32(off + 20, true);
+      const nlen = dv.getUint16(off + 28, true), xlen = dv.getUint16(off + 30, true), clen = dv.getUint16(off + 32, true), lho = dv.getUint32(off + 42, true);
+      files[td.decode(u8.subarray(off + 46, off + 46 + nlen))] = { method, csize, lho };
+      off += 46 + nlen + xlen + clen;
+    }
+    const read = async name => {
+      const f = files[name]; if (!f) return null;
+      const st = f.lho + 30 + dv.getUint16(f.lho + 26, true) + dv.getUint16(f.lho + 28, true);
+      const data = u8.subarray(st, st + f.csize);
+      if (f.method === 0) return td.decode(data);
+      if (f.method !== 8) throw new Error('compresión no soportada');
+      if (typeof DecompressionStream !== 'function') throw new Error('este navegador no puede leer .xlsx; guárdalo como .csv');
+      const out = await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+      return td.decode(out);
+    };
+    const xml = t => new DOMParser().parseFromString(t, 'application/xml');
+    const ssT = await read('xl/sharedStrings.xml');
+    const ss = ssT ? [...xml(ssT).getElementsByTagName('si')].map(si => [...si.getElementsByTagName('t')].map(t => t.textContent).join('')) : [];
+    const sheets = Object.keys(files).filter(n => /^xl\/worksheets\/sheet\d+\.xml$/.test(n)).sort((a, b) => parseInt(a.replace(/\D/g, ''), 10) - parseInt(b.replace(/\D/g, ''), 10));
+    if (!sheets.length) throw new Error('no se encontraron hojas en el archivo');
+    const cells = [];
+    for (const sn of sheets) {
+      const d = xml(await read(sn));
+      for (const c of d.getElementsByTagName('c')) {
+        const t = c.getAttribute('t'); let v;
+        if (t === 'inlineStr') v = [...c.getElementsByTagName('t')].map(x => x.textContent).join('');
+        else { const ve = c.getElementsByTagName('v')[0]; if (!ve) continue; v = ve.textContent; if (t === 's') v = ss[+v] || ''; }
+        v = String(v || '').trim();
+        if (v) cells.push(v);
+      }
+    }
+    return cells;
+  }
+
+  async function loadListFile(f) {
+    if (!f) return;
+    const n = f.name.toLowerCase();
+    try {
+      busy('Leyendo ' + f.name + '…');
+      let lines;
+      if (/\.(xlsx|xlsm)$/.test(n)) lines = await readXlsx(await f.arrayBuffer());
+      else if (/\.xls$/.test(n)) throw new Error('el formato .xls antiguo no es compatible: guárdalo como .xlsx o .csv');
+      else if (/\.csv$/.test(n)) lines = parseCSV((await f.text()).replace(/^\ufeff/, '')).flat().map(x => String(x).trim()).filter(Boolean);
+      else lines = (await f.text()).split(/[\r\n\t;]+/).map(x => x.trim()).filter(Boolean);
+      if (!lines.length) throw new Error('el archivo está vacío');
+      S.qFile = { name: f.name, lines };
+      S.q = '📂 ' + f.name;
+      $('#qI').value = S.q;
+      if (S.view === 'mgr') S.view = S.prevView || 'grid';
+      render();
+      $('#body').scrollTop = 0;
+      const L = D.lastSearch || {};
+      toast(`${f.name}: ${(D.lastList || []).length} AA encontrados${L.miss && L.miss.length ? ' · ' + L.miss.length + ' no encontrados' : ''}`);
+    } catch (e) { toast('No se pudo leer el archivo: ' + e.message); }
+    finally { busy(false); const fi = $('#qFileI'); if (fi) fi.value = ''; }
   }
 
   function applySearch() {
     const v = $('#qI').value.trim();
     if (!v) { clearSearch(); return; }
+    if (!(S.qFile && v === S.q)) S.qFile = null;
     S.q = v;
     if (S.view === 'mgr') S.view = S.prevView || 'grid';
     render();
     $('#body').scrollTop = 0;
-    const n = searchList().length;
-    toast(n ? `${n} coincidencia${n === 1 ? '' : 's'}` : 'Sin coincidencias');
+    const n = (D.lastList || []).length, L = D.lastSearch || {};
+    if (L.mode === 'list') toast(`${n} AA encontrados${L.miss.length ? ' · ' + L.miss.length + ' no encontrados' : ''}`);
+    else toast(n ? `${n} coincidencia${n === 1 ? '' : 's'}` : 'Sin coincidencias');
   }
 
   function clearSearch(silent) {
-    S.q = '';
+    S.q = ''; S.qFile = null;
     if (root && $('#qI')) $('#qI').value = '';
     if (!silent) render();
   }
@@ -939,6 +1066,8 @@
   .sub{font-size:12px;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .copy{cursor:copy;color:#e2e8f0;font-weight:700}
   .copy:hover{color:#ff9900}
+  .copy.bdg{font-weight:600;color:#cbd5e1;font-variant-numeric:tabular-nums}
+  .copy.bdg:hover{color:#ff9900}
   .tags{display:flex;gap:4px;flex-wrap:wrap;margin-top:3px}
   .tag{font-size:10.5px;padding:1px 6px;border-radius:6px;background:#1e293b;color:#cbd5e1;border:1px solid #2b3a55;white-space:nowrap}
   .tag.code{color:#ffb84d;border-color:#5a4520;background:#231a0b}
@@ -976,6 +1105,8 @@
   .toast{position:absolute;bottom:54px;left:50%;transform:translateX(-50%);background:#ff9900;color:#111;padding:7px 14px;border-radius:9px;font-weight:800;opacity:0;transition:opacity .2s;pointer-events:none;z-index:6}
   .toast.on{opacity:1}
   .t-cyan{color:#67e8f9}
+  .smiss{color:#fbbf24;font-weight:700}
+  #qI.drop{border-color:#ff9900;box-shadow:0 0 0 2px rgba(255,153,0,.45);background:#1a2440}
   .card{position:relative}
   .card.pick,tr.pick{cursor:pointer}
   .card.sel{border-color:#ff9900;background:#1a2440;box-shadow:inset 0 0 0 1px #ff9900}
@@ -1092,8 +1223,10 @@
           <input type="date" id="dateI" title="Fecha de INICIO del turno">
           <div class="seg" id="segD" title="Filtrar por departamento (Dept ID)"></div>
           <button class="ib" data-act="auto" id="autoB" title="Volver al turno actual automáticamente">⏱ Auto</button>
-          <input type="search" id="qI" placeholder="Nombre, login, ID o badge · Enter" style="flex:1;min-width:150px" autocomplete="off" spellcheck="false">
+          <input type="search" id="qI" placeholder="Nombre, login, ID o badge · pega varios · Enter" style="flex:1;min-width:150px" autocomplete="off" spellcheck="false" title="Busca uno o varios AA. Puedes pegar varios logins / IDs (una columna de Excel, o separados por coma, espacio o salto de línea) o arrastrar aquí un archivo .xlsx / .csv">
           <button class="ib pri" data-act="search" title="Buscar (Enter) · Esc para limpiar">🔍</button>
+          <button class="ib" data-act="qFile" title="Cargar Excel (.xlsx) o CSV con logins, Employee ID o badge: verás exactamente esos AA">📂</button>
+          <input type="file" id="qFileI" accept=".xlsx,.xlsm,.csv,.txt" style="display:none">
           <div class="msel" id="mgrBox">
             <button class="ib" data-act="mgrToggle" id="mgrBtn" title="Filtrar por uno o varios managers">👤 Managers ▾</button>
             <div class="mpop hide" id="mgrPop">
@@ -1152,6 +1285,23 @@
     qI.addEventListener('keyup', ev => ev.stopPropagation());
     qI.addEventListener('keypress', ev => ev.stopPropagation());
     qI.addEventListener('input', () => { if (!qI.value.trim() && S.q) clearSearch(); });
+    // Pegar varios (columna de Excel, lista con saltos de línea o tabs): busca directo
+    qI.addEventListener('paste', ev => {
+      const t = ((ev.clipboardData || window.clipboardData) && (ev.clipboardData || window.clipboardData).getData('text')) || '';
+      if (!/[\r\n\t]/.test(t.trim())) return;              // pegado normal de una sola línea
+      ev.preventDefault();
+      qI.value = t.split(/[\r\n\t]+/).map(x => x.trim()).filter(Boolean).join('; ');
+      S.qFile = null;
+      applySearch();
+    });
+    qI.addEventListener('dragover', ev => { if (ev.dataTransfer && [...ev.dataTransfer.types].includes('Files')) { ev.preventDefault(); qI.classList.add('drop'); } });
+    qI.addEventListener('dragleave', () => qI.classList.remove('drop'));
+    qI.addEventListener('drop', ev => {
+      qI.classList.remove('drop');
+      const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (f) { ev.preventDefault(); loadListFile(f); }
+    });
+    $('#qFileI').addEventListener('change', ev => loadListFile(ev.target.files && ev.target.files[0]));
     root.addEventListener('change', ev => { if (ev.target && ev.target.id === 'sepS') { S.sep = ev.target.value; save(); } });
     $('#grpS').addEventListener('change', ev => { S.group = ev.target.value; save(); render(); });
     root.addEventListener('change', ev => {
@@ -1254,6 +1404,7 @@
     const d = t.dataset;
     if (d.copy !== undefined) {
       ev.preventDefault();
+      if (d.copy && d.kind) { copyText(d.copy, `${d.kind === 'badge' ? 'Badge' : 'Employee ID'} copiado: ${d.copy}`); return; }
       if (d.copy) {
         const ar = S.selMode ? S.area : '';
         copyText(d.copy, `Login copiado y marcado ✓${ar ? ' → ' + ar : ''}: ${d.copy}`);
@@ -1326,6 +1477,8 @@
       case 'min': toggleMin(true); break;
       case 'refresh': loadAtt(true); break;
       case 'csv': exportCSV(); break;
+      case 'qFile': $('#qFileI').click(); break;
+      case 'copyMiss': { const m = (D.lastSearch || {}).miss || []; if (m.length) copyText(m.join('\n'), `${m.length} no encontrados copiados`); break; }
       case 'calOpen': openCal(); break;
       case 'calClose': $('#calM').classList.add('hide'); break;
       case 'calDeduce': {
@@ -1530,6 +1683,11 @@
   const teTag = x => !x.te ? '' : `<span class="tag te" title="${x.teConf ? 'Tiempo extra confirmado' : D.teSet.size ? 'Checó en su día de descanso, pero no está en la lista de TE confirmado' : 'Checó en su día de descanso (tiempo extra)'}">TE${x.teConf ? ' ✓' : D.teSet.size ? ' ?' : ''}</span>`;
   const stPill = x => x.teNoShow ? `<span class="pill red" title="Confirmó tiempo extra y no ha checado">No show TE</span>` : `<span class="pill ${ST[x.st].cls}">${ST[x.st].label}</span>`;
 
+  // Badge copiable (si el AA no tiene badge se muestra el Employee ID, también copiable)
+  const badgeHTML = e => e.badge
+    ? `<span class="copy bdg" data-copy="${esc(e.badge)}" data-kind="badge" title="Badge · clic para copiar (Employee ID ${esc(e.id)})">🪪 ${esc(e.badge)}</span>`
+    : `<span class="copy bdg" data-copy="${esc(e.id)}" data-kind="id" title="Sin badge en roster · clic para copiar el Employee ID">ID ${esc(e.id)}</span>`;
+
   const usedBadge = e => {
     const u = usedInfo(e.id); if (!u) return '';
     return `<span class="usedb${u.a ? ' area' : ''}" data-unuse="${esc(e.id)}" title="${u.a ? 'Asignado a ' + esc(u.a) : 'Ya usado'}${u.t ? ' · ' + hm(new Date(u.t)) : ''} · clic para quitar la marca">✓${u.a ? ' ' + esc(u.a) : ''}</span>`;
@@ -1595,7 +1753,7 @@
     if (S.dept !== 'ops') P.push(['dept', `Depto: ${deptName()}`]);
     if (S.mgrs.length) P.push(['mgrs', S.mgrs.length === 1 ? `Manager: ${fmtName(S.mgrs[0])}` : `${S.mgrs.length} managers`]);
     if (S.status !== 'all') P.push(['status', `Estado: ${ST_LABEL[S.status] || S.status}`]);
-    if (S.q) P.push(['q', `Búsqueda: “${S.q}”`]);
+    if (S.q) P.push(['q', S.qFile ? `Archivo: ${S.qFile.name}` : `Búsqueda: “${shortTxt(S.q, 40)}”`]);
     if (S.hideUsed) P.push(['hideUsed', 'Ocultando ✓ usados']);
     if (S.others) P.push(['others', '+ Otros turnos que checaron']);
     return P;
@@ -1630,7 +1788,7 @@
       <div class="ph"><span class="ini">${esc(initials(e.name))}</span><img loading="lazy" src="${PHOTO(e.id)}" alt=""></div>
       <div class="inf">
         <a class="nm" href="${tdLink(e.id)}" target="_blank" title="Abrir Time Details">${esc(fmtName(e.name))}</a>
-        <div class="sub"><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="Clic: copiar login y marcar ✓">${esc(e.login || '—')}</span>${usedBadge(e)} · ${esc(e.id)}</div>
+        <div class="sub"><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="Clic: copiar login y marcar ✓">${esc(e.login || '—')}</span>${usedBadge(e)} · ${badgeHTML(e)}</div>
         <div class="sub" title="Manager">👤 ${esc(fmtName(e.mgr) || '—')}</div>
         <div class="tags"><span class="tag code">${esc(e.shift || '—')}</span>${teTag(x)}${deptTag(e)}${newTag(x)}${e.type ? `<span class="tag">${esc(e.type)}</span>` : ''}${x.other ? '<span class="tag violet">Otro turno</span>' : ''}</div>
       </div>
@@ -1642,7 +1800,7 @@
     </div>`;
   }
 
-  const tableHead = () => `<thead><tr>${S.selMode ? '<th></th>' : ''}<th></th><th>Nombre</th><th>Login</th><th>Employee ID</th><th>Manager</th><th>Turno</th><th>Check-in</th><th>Última</th><th>Estado</th><th>vs inicio</th></tr></thead>`;
+  const tableHead = () => `<thead><tr>${S.selMode ? '<th></th>' : ''}<th></th><th>Nombre</th><th>Login</th><th>Badge</th><th>Manager</th><th>Turno</th><th>Check-in</th><th>Última</th><th>Estado</th><th>vs inicio</th></tr></thead>`;
 
   function tableRow(x) {
     const e = x.e, u = isUsed(e.id), sl = S.sel.has(e.id);
@@ -1651,7 +1809,7 @@
       <td><div class="ph sm"><span class="ini">${esc(initials(e.name))}</span><img loading="lazy" src="${PHOTO(e.id)}" alt=""></div></td>
       <td><a class="nm" target="_blank" href="${tdLink(e.id)}">${esc(fmtName(e.name))}</a></td>
       <td><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="Clic: copiar login y marcar ✓">${esc(e.login || '—')}</span>${usedBadge(e)}</td>
-      <td>${esc(e.id)}</td>
+      <td>${badgeHTML(e)}</td>
       <td>${esc(fmtName(e.mgr))}</td>
       <td><span class="tag code">${esc(e.shift)}</span> ${teTag(x)} ${deptTag(e)} ${newTag(x)}${x.other ? ' <span class="tag violet">Otro</span>' : ''}</td>
       <td class="mono">${x.noIn ? 'Falta In' : x.firstIn ? hm(x.firstIn) : '—'}</td>
@@ -1694,10 +1852,16 @@
 
     const body = $('#body'), st = body.scrollTop;
     if (S.q && D.roster.length) {
-      const bar = `<div class="sbar">🔍 <b>${list.length}</b> resultado${list.length === 1 ? '' : 's'} para “${esc(S.q)}” <small>· busca en todo el roster por nombre, login, ID o badge (ignora turno, depto, estado y manager)</small><button class="ib sm" data-act="clearq">✕ Limpiar</button></div>`;
+      const L = D.lastSearch || {};
+      const missH = L.miss && L.miss.length
+        ? ` · <span class="smiss" title="${esc(L.miss.join(', '))}">⚠ ${L.miss.length} no encontrado${L.miss.length === 1 ? '' : 's'}: ${esc(L.miss.slice(0, 6).join(', '))}${L.miss.length > 6 ? '…' : ''}</span> <button class="ib sm" data-act="copyMiss" title="Copiar los no encontrados">⧉</button>`
+        : '';
+      const bar = L.mode === 'list'
+        ? `<div class="sbar">🔍 ${L.file ? `📂 <b>${esc(L.file)}</b> · ` : 'Lista · '}<b>${list.length}</b> AA encontrado${list.length === 1 ? '' : 's'}${missH} <small>· en el orden de tu lista · busca en todo el roster</small><button class="ib sm" data-act="clearq">✕ Limpiar</button></div>`
+        : `<div class="sbar">🔍 <b>${list.length}</b> resultado${list.length === 1 ? '' : 's'} para “${esc(shortTxt(S.q, 60))}” <small>· busca en todo el roster por nombre, login, ID o badge (ignora turno, depto, estado y manager)</small><button class="ib sm" data-act="clearq">✕ Limpiar</button></div>`;
       body.innerHTML = bar + (list.length
         ? listHTML(list)
-        : `<div class="empty">Nadie coincide con “${esc(S.q)}”. Prueba con el login completo, el Employee ID o el inicio del nombre/apellido.</div>`);
+        : `<div class="empty">Nadie coincide con “${esc(shortTxt(S.q, 60))}”. Prueba con el login completo, el Employee ID o el inicio del nombre/apellido.</div>`);
     }
     else if (!D.roster.length) body.innerHTML = `<div class="empty">Roster no cargado. Usa “↻ Recargar roster”.</div>`;
     else if (!S.letters.length) body.innerHTML = `<div class="empty">Selecciona al menos un turno (chips de arriba).</div>`;
