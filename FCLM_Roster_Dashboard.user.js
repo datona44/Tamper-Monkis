@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FCLM Roster Dashboard (Turnos N/D)
 // @namespace    https://fclm-portal.amazon.com/
-// @version      1.8.0
+// @version      1.9.0
 // @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
 // @author       datonat
 // @match        https://fclm-portal.amazon.com/*
@@ -18,6 +18,7 @@
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @noframes
 // ==/UserScript==
+// CHANGELOG v1.9.0: Tiempo extra: calendario por letra, detección automática de letras en descanso y lista de TE confirmado (no shows). Las faltas solo cuentan el HC programado.
 // CHANGELOG v1.8.0: Controles compactos (⚙ Más), barra de filtros activos con Restablecer, agrupar tarjetas y nombre de área en cada grupo copiado (plan Zone RA + CSV).
 // CHANGELOG v1.7.1: Funciona también en las URLs regionales de FCLM (iad / dub / nrt).
 // CHANGELOG v1.7.0: Modo Seleccionar para copiar varios logins (Zone RA) y palomita ✓ de "ya usado" por turno.
@@ -32,7 +33,7 @@
   if (window.top !== window.self) return;
 
   /* ============================== CONFIG ============================== */
-  const VERSION = '1.8.0';
+  const VERSION = '1.9.0';
   const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
   const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
   const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
@@ -52,8 +53,15 @@
     sup: { label: 'Support',  short: 'SUP', cls: 'sup', ops: false },
   };
   const DEPT_KEYS = ['ops', 'ib', 'ob', 'sup', 'other'];
-  const GROUP_BY = { none: 'Sin agrupar', mgr: 'Manager', status: 'Estado', shift: 'Turno', dept: 'Departamento', area: 'Área Zone RA' };
-  const NEW_DAYS = 30;                                       // AA "Nuevo" si ingresó hace menos de N días
+  const GROUP_BY = { none: 'Sin agrupar', prog: 'Programado / TE', mgr: 'Manager', status: 'Estado', shift: 'Turno', dept: 'Departamento', area: 'Área Zone RA' };
+  const NEW_DAYS = 30;
+  // Tiempo extra (TE)
+  const AUTO_REST_THR = 0.20;     // letra con < 20% de check-in = en descanso (si no tiene calendario)
+  const AUTO_MIN_N = 5;           // ...y al menos 5 AA en roster
+  const AUTO_AFTER_MIN = 60;      // ...y solo después de 60 min de iniciado el turno
+  const DEDUCE_DAYS = 14;         // historial para deducir el calendario
+  const DEDUCE_THR = 0.40;        // un día cuenta como laboral si asistió >= 40% de la letra
+  const DOW = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];                                       // AA "Nuevo" si ingresó hace menos de N días
   // [offsetDía, hora, minuto] relativo a la FECHA DE INICIO del turno
   const SHIFTS = {
     D: { label: 'Día',   end: [0, 19, 0], qs: [0, 5, 30],  qe: [0, 19, 30] },
@@ -316,22 +324,75 @@
     };
   }
 
+  /* ---------- Tiempo extra: calendario por letra + detección automática ---------- */
+  const lc = v => String(v || '').trim().toLowerCase();
+  function getCal() { if (!D.cal) D.cal = store.get('cal_' + WH, {}); return D.cal; }
+  function saveCal(cal) { D.cal = cal; store.set('cal_' + WH, cal); }
+  function letterStat() {
+    const key = `${S.type}_${iso(S.date)}_${D.att ? D.att.ts : 0}_${D.rosterTs}`;
+    if (D._lsKey === key) return D._ls;
+    const m = {};
+    for (const e of D.roster) {
+      const c = code2(e); if (!c[1]) continue;
+      const r = m[c] || (m[c] = { t: 0, k: 0 });
+      r.t++;
+      const a = D.attMap.get(e.id);
+      if (a && a.punches.some(p => p.type === 'In')) r.k++;
+    }
+    D._lsKey = key; D._ls = m;
+    return m;
+  }
+  // ¿La letra trabaja hoy? cal = calendario guardado · auto = deducido de la asistencia actual
+  function schedInfo(code) {
+    const cal = getCal(), dow = S.date.getDay();
+    if (Array.isArray(cal[code])) return { sched: cal[code].includes(dow), src: 'cal' };
+    const ls = letterStat()[code];
+    const st = new Date(S.date); st.setHours(code[0] === 'N' ? 19 : 7, 0, 0, 0);
+    if (ls && ls.t >= AUTO_MIN_N && Date.now() >= st.getTime() + AUTO_AFTER_MIN * 60000 && ls.k / ls.t < AUTO_REST_THR)
+      return { sched: false, src: 'auto', pct: Math.round(ls.k * 100 / ls.t) };
+    return { sched: true, src: cal[code] === undefined ? 'auto' : 'cal' };
+  }
+
+  /* ---------- Lista de TE confirmado (por turno) ---------- */
+  const teKey = () => `${S.type}_${iso(S.date)}`;
+  function refreshTE() { D.teList = (store.get('te_' + WH, {})[teKey()]) || []; D.teSet = new Set(D.teList.map(lc)); }
+  function setTE(list) {
+    const all = store.get('te_' + WH, {});
+    if (list.length) all[teKey()] = list; else delete all[teKey()];
+    const lim = Date.now() - 7 * 86400000;
+    for (const k of Object.keys(all)) { const dd = parseISO(k.split('_')[1] || ''); if (!dd || dd.getTime() < lim) delete all[k]; }
+    store.set('te_' + WH, all);
+    refreshTE();
+  }
+
   function compute() {
     const sel = new Set(S.letters.map(l => S.type + l));
     const end = at(S.date, SHIFTS[S.type].end);
     const att = D.attMap, rows = [], seen = new Set();
+    if (!D.teSet) refreshTE();
+    const teSet = D.teSet, siCache = {};
     for (const e of D.roster) {
-      if (!sel.has(code2(e))) continue;
+      const c = code2(e), inSel = sel.has(c), conf = teSet.size > 0 && teSet.has(lc(e.login));
+      if (!inSel && !conf) continue;
       if (!matchDept(e)) continue;
+      const a = att.get(e.id);
+      const si = inSel ? (siCache[c] || (siCache[c] = schedInfo(c))) : { sched: false, src: 'te' };
+      const checked = !!(a && a.punches.some(p => p.type === 'In'));
+      if (!si.sched && !checked && !conf) continue;        // letra en descanso y no vino: no es falta
       seen.add(e.id);
-      rows.push(evalEmp(e, att.get(e.id), end, false));
+      const x = evalEmp(e, a, end, !inSel);
+      x.other = false;
+      x.sched = si.sched; x.te = !si.sched; x.teConf = x.te && conf; x.teNoShow = x.teConf && !x.firstIn;
+      rows.push(x);
     }
     if (S.others) {
       for (const [id, a] of att) {
         if (seen.has(id) || !a.punches.some(p => p.type === 'In')) continue;
         const e = D.byId.get(id) || { id, login: '', name: a.name, mgr: a.mgr, shift: a.shift, type: '', job: '', badge: '', dept: '' };
         if (!matchDept(e)) continue;
-        rows.push(evalEmp(e, a, end, true));
+        const x = evalEmp(e, a, end, true);
+        x.sched = false; x.te = false;
+        rows.push(x);
       }
     }
     return rows;
@@ -339,7 +400,7 @@
 
   /* ---------- Marcas "ya usado" (Zone RA), por turno: tipo + fecha de inicio ---------- */
   const usedKey = () => `${S.type}_${iso(S.date)}`;
-  function refreshUsed() { D.used = (store.get('used_' + WH, {})[usedKey()]) || {}; }
+  function refreshUsed() { D.used = (store.get('used_' + WH, {})[usedKey()]) || {}; refreshTE(); }
   const isUsed = id => !!(D.used && D.used[id]);
   // Valor guardado: { t: timestamp, a: área Zone RA } (versiones anteriores guardaban solo el número)
   const usedInfo = id => { const v = D.used && D.used[id]; if (!v) return null; return typeof v === 'number' ? { t: v, a: '' } : { t: v.t || 0, a: v.a || '' }; };
@@ -419,6 +480,10 @@
     const r = rows.filter(x => {
       if (s === 'checked' && !x.firstIn) return false;
       if ((s === 'none' || s === 'in' || s === 'out' || s === 'left') && x.st !== s) return false;
+      if ((s === 'none' || s === 'checked') && x.te) return false;          // faltas/asistencia = solo HC programado
+      if (s === 'te' && !(x.te && x.firstIn)) return false;
+      if (s === 'tens' && !x.teNoShow) return false;
+      if (s === 'tenc' && !(x.te && x.firstIn && !x.teConf)) return false;
       if (s === 'late' && !x.isLate) return false;
       if (s === 'noin' && !x.noIn) return false;
       if (s === 'new' && !x.isNew) return false;
@@ -545,7 +610,8 @@
       if (x.other) continue;
       const k = x.e.mgr || '';
       let r = m.get(k);
-      if (!r) { r = { mgr: k, t: 0, ck: 0, none: 0, inn: 0, out: 0, late: 0, nw: 0 }; m.set(k, r); }
+      if (!r) { r = { mgr: k, t: 0, ck: 0, none: 0, inn: 0, out: 0, late: 0, nw: 0, te: 0 }; m.set(k, r); }
+      if (x.te) { if (x.firstIn) r.te++; continue; }           // TE no cuenta en el HC programado
       r.t++;
       if (x.firstIn) r.ck++;
       if (x.st === 'none') r.none++;
@@ -554,16 +620,16 @@
       if (x.isLate) r.late++;
       if (x.isNew) r.nw++;
     }
-    const list = [...m.values()].map(r => Object.assign(r, { pct: r.t ? Math.round(r.ck * 100 / r.t) : 0 }));
+    const list = [...m.values()].filter(r => r.t || r.te).map(r => Object.assign(r, { pct: r.t ? Math.round(r.ck * 100 / r.t) : 0 }));
     return list.sort((a, b) => (a.pct - b.pct) || (b.t - a.t) || a.mgr.localeCompare(b.mgr));
   }
 
   function exportMgrCSV() {
     const list = mgrStats(compute());
     if (!list.length) { toast('No hay managers para exportar'); return; }
-    const lines = [['Fecha inicio turno', 'Turno', 'Turnos seleccionados', 'Departamento', 'Manager', 'Roster', 'Con check-in', 'Sin check-in', 'En piso', 'Fuera / break', 'Tarde', 'Nuevos', '% Asistencia'].join(',')];
+    const lines = [['Fecha inicio turno', 'Turno', 'Turnos seleccionados', 'Departamento', 'Manager', 'HC programado', 'Con check-in', 'Faltas', 'En piso', 'Fuera / break', 'Tarde', 'Nuevos', 'TE presentes', '% Asistencia'].join(',')];
     const sel = S.letters.map(l => S.type + l).join(' ');
-    for (const r of list) lines.push([ymd(S.date), SHIFTS[S.type].label, sel, deptName(), r.mgr || '(Sin manager)', r.t, r.ck, r.none, r.inn, r.out, r.late, r.nw, r.pct].map(csvq).join(','));
+    for (const r of list) lines.push([ymd(S.date), SHIFTS[S.type].label, sel, deptName(), r.mgr || '(Sin manager)', r.t, r.ck, r.none, r.inn, r.out, r.late, r.nw, r.te, r.pct].map(csvq).join(','));
     download(lines, 'Managers_' + deptShort());
     toast(`CSV exportado: ${list.length} managers`);
   }
@@ -573,7 +639,7 @@
     const rows = currentList();
     if (!rows.length) { toast('No hay filas para exportar'); return; }
     const H = ['Fecha inicio turno', 'Turno', 'Shift Pattern', 'Employee ID', 'Login', 'Nombre', 'Manager', 'Tipo empleo', 'Puesto',
-      'Estado', 'Check-in', 'Ultima checada', 'Tipo ultima', 'Min vs inicio', 'Tarde', 'Num checadas', 'Checadas', 'Origen', 'Fecha ingreso', 'Dias antiguedad', 'Nuevo', 'Departamento', 'Dept ID', 'Usado Zone RA', 'Area Zone RA'];
+      'Estado', 'Check-in', 'Ultima checada', 'Tipo ultima', 'Min vs inicio', 'Tarde', 'Num checadas', 'Checadas', 'Origen', 'Fecha ingreso', 'Dias antiguedad', 'Nuevo', 'Departamento', 'Dept ID', 'Usado Zone RA', 'Area Zone RA', 'Programado', 'Tiempo extra', 'TE confirmado'];
     const q = csvq;
     const lines = [H.join(',')];
     for (const x of rows) {
@@ -583,6 +649,7 @@
         x.late == null ? '' : x.late, x.isLate ? 'Si' : (x.noIn ? 'Falta In' : 'No'), x.ps.length,
         x.ps.map(p => `${p.type} ${hm(p.t)}`).join(' | '), x.other ? 'Otro turno' : 'Roster',
         x.e.start || '', x.tenure == null ? '' : x.tenure, x.isNew ? 'Si' : 'No', deptLabel(x.e), x.e.dept || '', isUsed(x.e.id) ? 'Si' : 'No', (usedInfo(x.e.id) || {}).a || '',
+        x.sched === false ? 'No' : 'Si', x.te ? 'Si' : 'No', x.teConf ? (x.teNoShow ? 'No show' : 'Si') : '',
       ].map(q).join(','));
     }
     download(lines, S.q ? 'Busqueda' : 'Roster_' + deptShort());
@@ -677,6 +744,112 @@
     showBanner(`
       <div class="uh"><span class="ui">✓</span><b>Actualizado a v${esc(VERSION)}</b><span class="uv">antes v${esc(seen)}</span><button class="ux" data-act="updClose">✕</button></div>
       ${list.length ? `<ul>${list.map(n => `<li><b>v${esc(n.v)}</b> ${esc(n.t)}</li>`).join('')}</ul>` : ''}`, 'done', 9000);
+  }
+
+  /* ============================== MODALES TE ============================== */
+  function calLetters() {
+    const P = S.type, set = new Set(DEFAULT_LETTERS);
+    for (const e of D.roster) { const c = code2(e); if (c[0] === P && c[1]) set.add(c[1]); }
+    const cnt = {}; for (const e of D.roster) { const c = code2(e); if (c[0] === P) cnt[c[1]] = (cnt[c[1]] || 0) + 1; }
+    return [...set].filter(l => cnt[l] || DEFAULT_LETTERS.includes(l)).sort((a, b) => (DEFAULT_LETTERS.indexOf(a) + 1 || 99) - (DEFAULT_LETTERS.indexOf(b) + 1 || 99) || a.localeCompare(b)).map(l => ({ l, n: cnt[l] || 0 }));
+  }
+
+  function openCal() {
+    const cal = getCal(), P = S.type;
+    D.calDraft = {};
+    for (const { l } of calLetters()) D.calDraft[P + l] = Array.isArray(cal[P + l]) ? cal[P + l].slice() : null;
+    D.calPct = D.calPct && D.calPct._k === P ? D.calPct : null;
+    renderCal(); $('#calM').classList.remove('hide');
+  }
+  function renderCal(msg) {
+    const P = S.type, today = S.date.getDay(), pc = D.calPct;
+    const rows = calLetters().map(({ l, n }) => {
+      const c = P + l, d = D.calDraft[c], si = schedInfo(c);
+      return `<tr><td class="l">${c} <small>${n} AA</small></td>${DOW.map((nm, i) => {
+        const on = d ? d.includes(i) : false, p = pc && pc[c] ? pc[c][i] : null;
+        return `<td class="${i === today ? 'today' : ''}"><input type="checkbox" data-cal="${c}" data-dow="${i}" ${on ? 'checked' : ''} ${d ? '' : 'disabled'}>${p != null ? `<span class="pc" title="Asistencia promedio de ${c} en ${nm}">${p}%</span>` : ''}</td>`;
+      }).join('')}
+        <td class="st">${d ? '📅 calendario' : `🤖 auto (hoy: ${si.sched ? 'programado' : 'descanso'})`}</td>
+        <td style="white-space:nowrap"><button class="ib sm" data-calp="${c}" data-v="front" title="Front: Dom–Mié">F</button> <button class="ib sm" data-calp="${c}" data-v="back" title="Back: Jue–Sáb">B</button> <button class="ib sm" data-calp="${c}" data-v="auto" title="Sin calendario: detección automática">Auto</button></td></tr>`;
+    }).join('');
+    $('#calBox').innerHTML = `<h3>📅 Calendario de turnos · ${SHIFTS[P].label}</h3>
+      <p class="mh">Marca qué días <b>inicia</b> turno cada letra (la noche cuenta el día en que empieza). En sus días de descanso, la letra no cuenta en el HC programado ni como falta: solo aparecen como <b>TE</b> quienes checaron.<br>
+      Letras en <b>Auto</b> usan la detección: si después de ${AUTO_AFTER_MIN} min de iniciado el turno checó menos del ${Math.round(AUTO_REST_THR * 100)}% de la letra, se toma como descanso. Hoy es <b>${DOW[today]} ${ymd(S.date)}</b>.</p>
+      <table class="caltb"><thead><tr><th style="text-align:left">Letra</th>${DOW.map((d, i) => `<th class="${i === today ? 'today' : ''}">${d}</th>`).join('')}<th>Modo</th><th>Rápido</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="mft">
+        <button class="ib" data-act="calDeduce" title="Lee la asistencia de los últimos ${DEDUCE_DAYS} turnos de ${SHIFTS[P].label} y propone los días de cada letra">🔍 Deducir de los últimos ${DEDUCE_DAYS} días</button>
+        <span class="muted" id="calMsg" style="color:#94a3b8">${msg || (pc ? 'Propuesta lista: revisa y guarda. El % es la asistencia promedio de ese día.' : '')}</span>
+        <span class="sp" style="flex:1"></span>
+        <button class="ib" data-act="calClose">Cancelar</button>
+        <button class="ib pri" data-act="calSave">Guardar</button>
+      </div>`;
+  }
+
+  async function deduceCal() {
+    const P = S.type, days = [];
+    for (let i = 1; i <= DEDUCE_DAYS; i++) days.push(addDays(S.date, -i));
+    const byLetter = {}; for (const e of D.roster) { const c = code2(e); if (c[0] === P && c[1]) (byLetter[c] || (byLetter[c] = new Set())).add(e.id); }
+    const acc = {};   // c -> dow -> [ratios]
+    let done = 0, fail = 0;
+    const work = days.slice();
+    const worker = async () => {
+      while (work.length) {
+        const d = work.shift();
+        try {
+          const a = await fetchAttendance(P, d), ins = new Set();
+          for (const r of a.rows) if (r[4] === 'In') ins.add(r[0]);
+          for (const c in byLetter) {
+            const ids = byLetter[c]; if (ids.size < 3) continue;
+            let k = 0; for (const id of ids) if (ins.has(id)) k++;
+            ((acc[c] || (acc[c] = {}))[d.getDay()] || (acc[c][d.getDay()] = [])).push(k / ids.size);
+          }
+        } catch (e) { fail++; }
+        done++;
+        const m = root.querySelector('#calMsg'); if (m) m.textContent = `Leyendo asistencia ${done}/${DEDUCE_DAYS}…`;
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    const pct = { _k: P };
+    for (const c in acc) {
+      pct[c] = {}; const sel = [];
+      for (let i = 0; i < 7; i++) {
+        const v = (acc[c][i] || []).sort((a, b) => a - b);
+        if (!v.length) continue;
+        const med = v[Math.floor(v.length / 2)];
+        pct[c][i] = Math.round(med * 100);
+        if (med >= DEDUCE_THR) sel.push(i);
+      }
+      if (c in D.calDraft) D.calDraft[c] = sel;
+    }
+    D.calPct = pct;
+    renderCal(fail ? `Propuesta lista (${fail} día(s) no se pudieron leer). Revisa y guarda.` : 'Propuesta lista: revisa y guarda. El % es la asistencia promedio de ese día.');
+  }
+
+  function openTE() {
+    refreshTE();
+    $('#teBox').innerHTML = `<h3>📋 TE confirmado · ${SHIFTS[S.type].label} ${ymd(S.date)}</h3>
+      <p class="mh">Pega los logins (o Employee ID / badge) de quienes aceptaron tiempo extra en este turno: uno por línea, con coma o espacio.<br>
+      Verás <b>No show TE</b> (confirmó y no checó) y <b>TE sin confirmar</b> (checó en su descanso sin estar en la lista). La lista se guarda solo para este turno.</p>
+      <textarea id="teTA" spellcheck="false" placeholder="login1&#10;login2&#10;login3">${esc(D.teList.join('\n'))}</textarea>
+      <div class="mft"><span id="teMsg" style="color:#94a3b8">${D.teList.length ? D.teList.length + ' logins guardados' : 'Sin lista para este turno'}</span>
+        <span class="sp" style="flex:1"></span>
+        <button class="ib" data-act="teClear" ${D.teList.length ? '' : 'disabled'}>🗑 Borrar lista</button>
+        <button class="ib" data-act="teClose">Cancelar</button>
+        <button class="ib pri" data-act="teSave">Guardar</button></div>`;
+    $('#teM').classList.remove('hide');
+    setTimeout(() => $('#teTA').focus(), 0);
+  }
+  function saveTEFromUI() {
+    const toks = $('#teTA').value.split(/[\s,;]+/).map(t => t.trim()).filter(Boolean);
+    const idx = new Map();
+    for (const e of D.roster) { [e.login, e.id, e.badge].forEach(v => { if (v) idx.set(lc(v), e.login); }); }
+    const out = [], miss = [];
+    for (const t of toks) { const l = idx.get(lc(t)); if (l) { if (!out.includes(l)) out.push(l); } else miss.push(t); }
+    setTE(out);
+    $('#teM').classList.add('hide');
+    render();
+    toast(`TE confirmado: ${out.length} AA${miss.length ? ` · ${miss.length} no encontrados en roster` : ''}`);
+    if (miss.length) console.warn('[FRD] TE no encontrados en roster:', miss);
   }
 
   /* ============================== UI ============================== */
@@ -858,6 +1031,29 @@
   .tag.ib{color:#93c5fd;border-color:#1e3a8a;background:#0b1a3a;font-weight:800}
   .tag.ob{color:#f9a8d4;border-color:#831843;background:#2a0b1c;font-weight:800}
   .seg button .cnt{font-size:10px;opacity:.75;margin-left:4px;font-variant-numeric:tabular-nums}
+  .tag.te{color:#ddd6fe;border-color:#5b21b6;background:#241445;font-weight:800}
+  .chip.rest{border-style:dashed;opacity:.8}
+  .chip.rest .n{color:#c4b5fd}
+  .chip .rtag{font-size:9.5px;color:#a78bfa;margin-top:2px;white-space:nowrap}
+  .frest{background:#241445;border:1px solid #5b21b6;color:#ddd6fe;border-radius:999px;padding:2px 9px;font-weight:700}
+  .frest small{color:#a78bfa}
+  .modal{position:absolute;inset:0;background:rgba(5,10,20,.78);z-index:8;display:flex;align-items:flex-start;justify-content:center;padding:40px 14px;overflow:auto}
+  .modal.hide{display:none}
+  .mbox{background:#0b1220;border:1px solid #2b3a55;border-radius:12px;box-shadow:0 20px 50px rgba(0,0,0,.6);padding:14px 16px;width:min(760px,100%);color:#e2e8f0;font-size:12.5px}
+  .mbox h3{margin:0 0 4px;font-size:15px}
+  .mbox .mh{color:#94a3b8;margin:0 0 10px;font-size:12px;line-height:1.45}
+  .mbox .mft{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}
+  .caltb{width:100%;border-collapse:collapse}
+  .caltb th,.caltb td{padding:5px 6px;border-bottom:1px solid #182238;text-align:center}
+  .caltb th{color:#94a3b8;font-weight:700}
+  .caltb th.today{color:#ff9900}
+  .caltb td.l{text-align:left;font-weight:900;color:#ffb84d;white-space:nowrap}
+  .caltb td.l small{color:#94a3b8;font-weight:600}
+  .caltb td.today{background:#14203a}
+  .caltb .pc{display:block;font-size:9.5px;color:#64748b;margin-top:1px}
+  .caltb .st{font-size:11px;color:#94a3b8;white-space:nowrap}
+  .mbox textarea{width:100%;min-height:150px;background:#111a2e;border:1px solid #2b3a55;color:#e2e8f0;border-radius:8px;padding:8px;font-family:Consolas,monospace;font-size:12px;resize:vertical;outline:none}
+  .mbox textarea:focus{border-color:#ff9900}
   .tag.new{color:#67e8f9;border-color:#155e75;background:#082f3a;font-weight:700}
   .tb tr.mrow{cursor:pointer}
   .tb tr.mrow.sel td{background:#1a2440}
@@ -937,6 +1133,8 @@
           <button class="ib sm" data-act="updCheck" title="Revisar si hay una versión nueva en GitHub">⬆ Buscar actualización</button>
           <span>v${VERSION}</span>
         </div>
+        <div class="modal hide" id="calM"><div class="mbox" id="calBox"></div></div>
+        <div class="modal hide" id="teM"><div class="mbox" id="teBox"></div></div>
         <div class="ld" id="ld"><div><div class="spin"></div><div id="ldT">Cargando…</div></div></div>
         <div class="toast" id="toast"></div>
       </div>`;
@@ -956,6 +1154,19 @@
     qI.addEventListener('input', () => { if (!qI.value.trim() && S.q) clearSearch(); });
     root.addEventListener('change', ev => { if (ev.target && ev.target.id === 'sepS') { S.sep = ev.target.value; save(); } });
     $('#grpS').addEventListener('change', ev => { S.group = ev.target.value; save(); render(); });
+    root.addEventListener('change', ev => {
+      const t = ev.target; if (!t || !t.dataset || !t.dataset.cal) return;
+      const c = t.dataset.cal, i = +t.dataset.dow, d = D.calDraft[c] || (D.calDraft[c] = []);
+      if (t.checked) { if (!d.includes(i)) d.push(i); } else D.calDraft[c] = d.filter(x => x !== i);
+    });
+    ['keydown', 'keyup', 'keypress'].forEach(tp => root.addEventListener(tp, ev => {
+      if (!ev.target || ev.target.id !== 'teTA') return;
+      ev.stopPropagation();
+      if (tp === 'keydown' && ev.key === 'Escape') { ev.preventDefault(); $('#teM').classList.add('hide'); }
+      if (tp === 'keydown' && ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); saveTEFromUI(); }
+    }, true));
+    $('#calM').addEventListener('mousedown', ev => { if (ev.target.id === 'calM') $('#calM').classList.add('hide'); });
+    $('#teM').addEventListener('mousedown', ev => { if (ev.target.id === 'teM') $('#teM').classList.add('hide'); });
     // Campo Área (barra de selección): se re-dibuja, por eso se escucha en el shadow root
     root.addEventListener('input', ev => {
       if (!ev.target || ev.target.id !== 'areaI') return;
@@ -1038,7 +1249,7 @@
   }
 
   function onClick(ev) {
-    const t = ev.target.closest('[data-act],[data-type],[data-view],[data-letter],[data-kpi],[data-copy],[data-preset],[data-mgr],[data-dept],[data-unuse],[data-pick],[data-gtog],[data-gsel],[data-gcopy],[data-fclr]');
+    const t = ev.target.closest('[data-act],[data-type],[data-view],[data-letter],[data-kpi],[data-copy],[data-preset],[data-mgr],[data-dept],[data-unuse],[data-pick],[data-gtog],[data-gsel],[data-gcopy],[data-fclr],[data-calp]');
     if (!t) return;
     const d = t.dataset;
     if (d.copy !== undefined) {
@@ -1052,6 +1263,10 @@
     }
     if (d.unuse) { setUsed([d.unuse], false); toast('Marca quitada'); render(); return; }
     if (d.fclr) { clearFilter(d.fclr); save(); render(); return; }
+    if (d.calp) {
+      D.calDraft[d.calp] = d.v === 'front' ? [0, 1, 2, 3] : d.v === 'back' ? [4, 5, 6] : null;
+      renderCal(); return;
+    }
     if (d.gtog !== undefined) { const g = gid(d.gtog); if (S.collapsed.has(g)) S.collapsed.delete(g); else S.collapsed.add(g); render(); return; }
     if (d.gsel !== undefined || d.gcopy !== undefined) {
       const k = d.gsel !== undefined ? d.gsel : d.gcopy;
@@ -1111,6 +1326,23 @@
       case 'min': toggleMin(true); break;
       case 'refresh': loadAtt(true); break;
       case 'csv': exportCSV(); break;
+      case 'calOpen': openCal(); break;
+      case 'calClose': $('#calM').classList.add('hide'); break;
+      case 'calDeduce': {
+        if (D.deducing) break;
+        D.deducing = true; t.disabled = true;
+        deduceCal().catch(e => renderCal('Error: ' + e.message)).finally(() => { D.deducing = false; });
+        break;
+      }
+      case 'calSave': {
+        const cal = Object.assign({}, getCal());
+        for (const c in D.calDraft) { if (D.calDraft[c]) cal[c] = D.calDraft[c].slice().sort(); else delete cal[c]; }
+        saveCal(cal); $('#calM').classList.add('hide'); render(); toast('Calendario guardado'); break;
+      }
+      case 'teOpen': openTE(); break;
+      case 'teClose': $('#teM').classList.add('hide'); break;
+      case 'teSave': saveTEFromUI(); break;
+      case 'teClear': setTE([]); $('#teM').classList.add('hide'); render(); toast('Lista de TE borrada'); break;
       case 'planCsv': exportPlanCSV(); break;
       case 'more': S.more = !S.more; save(); syncCtl(); break;
       case 'freset': ['letters', 'dept', 'mgrs', 'status', 'q', 'hideUsed', 'others'].forEach(clearFilter); save(); render(); toast('Filtros restablecidos'); break;
@@ -1231,29 +1463,40 @@
     const letters = [...DEFAULT_LETTERS, ...extra];
     $('#chips').innerHTML = letters.map(L => {
       const s = stats[L] || { t: 0, k: 0 }, pct = s.t ? Math.round(s.k * 100 / s.t) : 0, on = S.letters.includes(L);
-      return `<div class="chip ${on ? 'on' : ''}" data-letter="${esc(L)}" title="${P}${esc(L)}: ${s.k} con check-in de ${s.t} en roster (${pct}%)">
+      const si = schedInfo(P + L);
+      if (!si.sched) {
+        return `<div class="chip rest ${on ? 'on' : ''}" data-letter="${esc(L)}" title="${P}${esc(L)} descansa hoy (${si.src === 'cal' ? 'calendario' : 'detectado automáticamente: ' + pct + '% de asistencia'}). Solo cuentan como TE quienes checaron; los demás no son falta.">
+          <span class="c">${P}${esc(L)}</span><span class="n">TE ${s.k}</span><div class="rtag">🛌 descanso${si.src === 'auto' ? ' · auto' : ''}</div></div>`;
+      }
+      return `<div class="chip ${on ? 'on' : ''}" data-letter="${esc(L)}" title="${P}${esc(L)} programado hoy${si.src === 'cal' ? ' (calendario)' : ''}: ${s.k} con check-in de ${s.t} en roster (${pct}%)">
         <span class="c">${P}${esc(L)}</span><span class="n">${s.k}/${s.t}</span><div class="bar"><i style="width:${pct}%"></i></div></div>`;
-    }).join('') + `<div class="chipAct"><button class="ib sm" data-preset="def">Base (6)</button><button class="ib sm" data-preset="all">Todos</button></div>`;
+    }).join('') + `<div class="chipAct"><button class="ib sm" data-preset="def">Base (6)</button><button class="ib sm" data-preset="all">Todos</button>
+      <button class="ib sm" data-act="calOpen" title="Qué días trabaja cada letra">📅 Calendario</button>
+      <button class="ib sm ${D.teSet.size ? 'on' : ''}" data-act="teOpen" title="Logins que aceptaron tiempo extra en este turno">📋 TE confirmado${D.teSet.size ? ' (' + D.teSet.size + ')' : ''}</button></div>`;
   }
 
   function renderKpis(base) {
-    const ros = base.filter(x => !x.other);
+    const ros = base.filter(x => !x.other && x.sched !== false);
     const cnt = f => base.filter(f).length;
     const c = {
       all: base.length, checked: cnt(x => x.firstIn), none: cnt(x => x.st === 'none'), in: cnt(x => x.st === 'in'),
       out: cnt(x => x.st === 'out'), left: cnt(x => x.st === 'left'), late: cnt(x => x.isLate), noin: cnt(x => x.noIn), nw: cnt(x => x.isNew), used: cnt(x => isUsed(x.e.id)), other: cnt(x => x.other),
+      prog: cnt(x => x.sched && !x.other), te: cnt(x => x.te && x.firstIn), tens: cnt(x => x.teNoShow), tenc: cnt(x => x.te && x.firstIn && !x.teConf),
     };
+    c.checked = cnt(x => x.firstIn && !x.te); c.none = cnt(x => x.st === 'none' && !x.te);
     const pct = ros.length ? Math.round(ros.filter(x => x.firstIn).length * 100 / ros.length) : 0;
     const K = [
-      ['all', `HC ${deptShort()}`, '', c.all], ['checked', 'Con check-in', 'green', c.checked], ['none', 'Sin check-in', 'red', c.none],
+      ['all', `HC programado ${deptShort()}`, '', c.prog], ['checked', 'Con check-in', 'green', c.checked], ['none', 'Faltas', 'red', c.none],
       ['in', 'En piso', 'green', c.in], ['out', 'Fuera / break', 'amber', c.out], ['left', 'Salieron', 'gray', c.left],
       ['late', `Tarde (>${S.tol} min)`, 'red', c.late], ['noin', 'Falta In', 'amber', c.noin], ['new', `Nuevos (<${NEW_DAYS}d)`, 'cyan', c.nw],
     ];
+    if (c.te || D.teSet.size) K.push(['te', 'TE presentes', 'violet', c.te]);
+    if (D.teSet.size) K.push(['tens', 'No show TE', 'red', c.tens], ['tenc', 'TE sin confirmar', 'amber', c.tenc]);
     if (S.others) K.push(['other', 'Otros turnos', 'violet', c.other]);
     if (S.selMode || c.used) K.push(['used', '✓ Ya usados', 'green', c.used]);
     $('#kpis').innerHTML = K.map(([k, l, cls, v]) =>
       `<div class="kpi ${S.status === k ? 'on' : ''}" data-kpi="${k}" title="Filtrar: ${esc(l)}"><div class="v ${cls ? 't-' + cls : ''}">${v}</div><div class="l">${esc(l)}</div></div>`).join('') +
-      `<div class="kpi" data-kpi="all" title="% del roster seleccionado con check-in"><div class="v t-amber">${pct}%</div><div class="l">Asistencia roster</div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+      `<div class="kpi" data-kpi="all" title="% del HC programado con check-in (sin contar TE)"><div class="v t-amber">${pct}%</div><div class="l">Asistencia programado</div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
     return { c, pct, ros: ros.length };
   }
 
@@ -1263,17 +1506,17 @@
   function mgrHTML(all) {
     const list = mgrStats(all);
     if (!list.length) return `<div class="empty">Sin managers para los turnos seleccionados.</div>`;
-    const T = list.reduce((a, r) => { for (const k of ['t', 'ck', 'none', 'inn', 'out', 'late', 'nw']) a[k] += r[k]; return a; }, { t: 0, ck: 0, none: 0, inn: 0, out: 0, late: 0, nw: 0 });
+    const T = list.reduce((a, r) => { for (const k of ['t', 'ck', 'none', 'inn', 'out', 'late', 'nw', 'te']) a[k] += r[k]; return a; }, { t: 0, ck: 0, none: 0, inn: 0, out: 0, late: 0, nw: 0, te: 0 });
     const tp = T.t ? Math.round(T.ck * 100 / T.t) : 0;
     const col = p => p >= 90 ? '#22c55e' : p >= 70 ? '#f59e0b' : '#ef4444';
     const cell = p => `<span class="mono" style="color:${col(p)}">${p}%</span><span class="pbar"><i style="width:${p}%;background:${col(p)}"></i></span>`;
     return `<p class="hint">Ordenado de menor a mayor asistencia · clic: ver su gente · Ctrl+clic: seleccionar varios · solo roster de ${S.letters.map(l => S.type + l).join(', ')} · ${esc(deptName())}</p>
-      <table class="tb"><thead><tr><th>Manager</th><th class="num">Roster</th><th class="num">Con check-in</th><th class="num">Sin check-in</th><th class="num">En piso</th><th class="num">Fuera</th><th class="num">Tarde</th><th class="num">Nuevos</th><th>Asistencia</th></tr></thead><tbody>${
+      <table class="tb"><thead><tr><th>Manager</th><th class="num">HC prog.</th><th class="num">Con check-in</th><th class="num">Faltas</th><th class="num">En piso</th><th class="num">Fuera</th><th class="num">Tarde</th><th class="num">Nuevos</th><th class="num">TE</th><th>Asistencia</th></tr></thead><tbody>${
       list.map(r => `<tr class="mrow ${r.mgr && S.mgrs.includes(r.mgr) ? 'sel' : ''}" ${r.mgr ? `data-mgr="${esc(r.mgr)}"` : ''} title="${r.mgr ? 'Clic: ver la gente de ' + esc(fmtName(r.mgr)) + ' · Ctrl+clic: agregar a la selección' : ''}">
         <td><b>${esc(fmtName(r.mgr) || '(Sin manager)')}</b></td><td class="num">${r.t}</td><td class="num t-green">${r.ck}</td>
         <td class="num ${r.none ? 't-red' : ''}">${r.none}</td><td class="num">${r.inn}</td><td class="num ${r.out ? 't-amber' : ''}">${r.out}</td>
-        <td class="num ${r.late ? 't-red' : ''}">${r.late}</td><td class="num ${r.nw ? 't-cyan' : ''}">${r.nw}</td><td>${cell(r.pct)}</td></tr>`).join('')
-      }</tbody><tfoot><tr><td>Total (${list.length})</td><td class="num">${T.t}</td><td class="num">${T.ck}</td><td class="num">${T.none}</td><td class="num">${T.inn}</td><td class="num">${T.out}</td><td class="num">${T.late}</td><td class="num">${T.nw}</td><td>${cell(tp)}</td></tr></tfoot></table>`;
+        <td class="num ${r.late ? 't-red' : ''}">${r.late}</td><td class="num ${r.nw ? 't-cyan' : ''}">${r.nw}</td><td class="num ${r.te ? 't-violet' : ''}">${r.te}</td><td>${cell(r.pct)}</td></tr>`).join('')
+      }</tbody><tfoot><tr><td>Total (${list.length})</td><td class="num">${T.t}</td><td class="num">${T.ck}</td><td class="num">${T.none}</td><td class="num">${T.inn}</td><td class="num">${T.out}</td><td class="num">${T.late}</td><td class="num">${T.nw}</td><td class="num">${T.te}</td><td>${cell(tp)}</td></tr></tfoot></table>`;
   }
 
   function lateHTML(x) {
@@ -1283,6 +1526,9 @@
     if (x.late <= 0) return `<span class="pill green">A tiempo</span>`;
     return `<span class="pill gray">+${x.late}m</span>`;
   }
+
+  const teTag = x => !x.te ? '' : `<span class="tag te" title="${x.teConf ? 'Tiempo extra confirmado' : D.teSet.size ? 'Checó en su día de descanso, pero no está en la lista de TE confirmado' : 'Checó en su día de descanso (tiempo extra)'}">TE${x.teConf ? ' ✓' : D.teSet.size ? ' ?' : ''}</span>`;
+  const stPill = x => x.teNoShow ? `<span class="pill red" title="Confirmó tiempo extra y no ha checado">No show TE</span>` : `<span class="pill ${ST[x.st].cls}">${ST[x.st].label}</span>`;
 
   const usedBadge = e => {
     const u = usedInfo(e.id); if (!u) return '';
@@ -1294,6 +1540,7 @@
   const isCollapsed = k => S.collapsed.has(gid(k));
   function groupKey(x) {
     switch (S.group) {
+      case 'prog': return x.te ? (x.teNoShow ? '3' : '2') : (x.firstIn ? '0' : '1');
       case 'mgr': return x.e.mgr || '';
       case 'status': return x.st;
       case 'shift': return x.e.shift || '';
@@ -1303,6 +1550,7 @@
     return '';
   }
   function groupLabel(k) {
+    if (S.group === 'prog') return { 0: 'Programados · presentes', 1: 'Programados · faltas', 2: 'Tiempo extra · presentes', 3: 'Tiempo extra · no show' }[k] || k;
     if (S.group === 'status') return ST[k] ? ST[k].label : k;
     if (S.group === 'mgr') return k ? fmtName(k) : '(Sin manager)';
     if (S.group === 'area') return k || 'Disponibles (sin asignar)';
@@ -1339,7 +1587,7 @@
   }
 
   /* ---------- Barra de filtros activos ---------- */
-  const ST_LABEL = { checked: 'Con check-in', none: 'Sin check-in', in: 'En piso', out: 'Fuera / break', left: 'Salieron', late: 'Tarde', noin: 'Falta In', new: 'Nuevos', other: 'Otros turnos', used: '✓ Ya usados' };
+  const ST_LABEL = { te: 'TE presentes', tens: 'No show TE', tenc: 'TE sin confirmar', checked: 'Con check-in', none: 'Faltas', in: 'En piso', out: 'Fuera / break', left: 'Salieron', late: 'Tarde', noin: 'Falta In', new: 'Nuevos', other: 'Otros turnos', used: '✓ Ya usados' };
   const sameLetters = () => S.letters.slice().sort().join() === DEFAULT_LETTERS.slice().sort().join();
   function activeFilters() {
     const P = [];
@@ -1358,7 +1606,9 @@
     const grp = S.group !== 'none'
       ? `<span class="fpill g"><span>Agrupado: ${esc(GROUP_BY[S.group])}</span><button data-fclr="group" title="Quitar agrupación">✕</button></span><button class="ib sm" data-act="gexp" title="Expandir todos los grupos">⊞</button><button class="ib sm" data-act="gcol" title="Colapsar todos los grupos">⊟</button>`
       : '';
-    $('#fbar').innerHTML = `<span class="flab">${P.length ? 'Filtros:' : 'Sin filtros extra'}</span>${pills}${grp}<span class="sp"></span><span class="fcnt">Mostrando <b>${shown}</b> de ${total}</span>${P.length ? '<button class="ib sm" data-act="freset" title="Quitar todos los filtros">↺ Restablecer</button>' : ''}`;
+    const rest = S.letters.map(l => [S.type + l, schedInfo(S.type + l)]).filter(([, si]) => !si.sched);
+    const restH = rest.length ? `<span class="frest" title="Estas letras no cuentan en el HC programado ni como faltas; solo aparecen quienes checaron (TE). Ajusta en 📅 Calendario.">🛌 Descansan hoy: ${rest.map(([c, si]) => c + (si.src === 'auto' ? '*' : '')).join(' ')}${rest.some(([, si]) => si.src === 'auto') ? ' <small>(* auto)</small>' : ''}</span>` : '';
+    $('#fbar').innerHTML = `<span class="flab">${P.length ? 'Filtros:' : 'Sin filtros extra'}</span>${pills}${grp}${restH}<span class="sp"></span><span class="fcnt">Mostrando <b>${shown}</b> de ${total}</span>${P.length ? '<button class="ib sm" data-act="freset" title="Quitar todos los filtros">↺ Restablecer</button>' : ''}`;
   }
   function clearFilter(k) {
     if (k === 'letters') S.letters = DEFAULT_LETTERS.slice();
@@ -1382,10 +1632,10 @@
         <a class="nm" href="${tdLink(e.id)}" target="_blank" title="Abrir Time Details">${esc(fmtName(e.name))}</a>
         <div class="sub"><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="Clic: copiar login y marcar ✓">${esc(e.login || '—')}</span>${usedBadge(e)} · ${esc(e.id)}</div>
         <div class="sub" title="Manager">👤 ${esc(fmtName(e.mgr) || '—')}</div>
-        <div class="tags"><span class="tag code">${esc(e.shift || '—')}</span>${deptTag(e)}${newTag(x)}${e.type ? `<span class="tag">${esc(e.type)}</span>` : ''}${x.other ? '<span class="tag violet">Otro turno</span>' : ''}</div>
+        <div class="tags"><span class="tag code">${esc(e.shift || '—')}</span>${teTag(x)}${deptTag(e)}${newTag(x)}${e.type ? `<span class="tag">${esc(e.type)}</span>` : ''}${x.other ? '<span class="tag violet">Otro turno</span>' : ''}</div>
       </div>
       <div class="ck">
-        <span class="pill ${ST[x.st].cls}">${ST[x.st].label}</span>
+        ${stPill(x)}
         <div class="tm">${x.noIn ? `<small>OUT</small>${hm(x.firstIn)}` : x.firstIn ? `<small>IN</small>${hm(x.firstIn)}` : '—'}</div>
         ${outLine}${lateHTML(x)}
       </div>
@@ -1403,10 +1653,10 @@
       <td><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="Clic: copiar login y marcar ✓">${esc(e.login || '—')}</span>${usedBadge(e)}</td>
       <td>${esc(e.id)}</td>
       <td>${esc(fmtName(e.mgr))}</td>
-      <td><span class="tag code">${esc(e.shift)}</span> ${deptTag(e)} ${newTag(x)}${x.other ? ' <span class="tag violet">Otro</span>' : ''}</td>
+      <td><span class="tag code">${esc(e.shift)}</span> ${teTag(x)} ${deptTag(e)} ${newTag(x)}${x.other ? ' <span class="tag violet">Otro</span>' : ''}</td>
       <td class="mono">${x.noIn ? 'Falta In' : x.firstIn ? hm(x.firstIn) : '—'}</td>
       <td class="mono">${x.last ? `${x.last.type} ${hm(x.last.t)}` : '—'}</td>
-      <td><span class="pill ${ST[x.st].cls}">${ST[x.st].label}</span></td>
+      <td>${stPill(x)}</td>
       <td>${lateHTML(x)}</td></tr>`;
   }
 
