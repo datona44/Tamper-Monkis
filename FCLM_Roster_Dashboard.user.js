@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FCLM Roster Dashboard (Turnos N/D)
 // @namespace    https://fclm-portal.amazon.com/
-// @version      1.10.1
+// @version      1.10.2
 // @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
 // @author       datonat
 // @match        https://fclm-portal.amazon.com/*
@@ -18,6 +18,7 @@
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @noframes
 // ==/UserScript==
+// CHANGELOG v1.10.2: Botones en la parte inferior para quitar todas las palomitas ✓ del turno (o solo las de la lista visible).
 // CHANGELOG v1.10.1: Cada AA muestra su Badge (en lugar del Employee ID) y se copia con un clic.
 // CHANGELOG v1.10.0: Búsqueda múltiple: pega varios logins / IDs (o una columna de Excel) o carga un .xlsx / .csv y verás exactamente esos AA, con la lista de no encontrados.
 // CHANGELOG v1.9.0: Tiempo extra: calendario por letra, detección automática de letras en descanso y lista de TE confirmado (no shows). Las faltas solo cuentan el HC programado.
@@ -35,7 +36,7 @@
   if (window.top !== window.self) return;
 
   /* ============================== CONFIG ============================== */
-  const VERSION = '1.10.1';
+  const VERSION = '1.10.2';
   const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
   const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
   const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
@@ -1126,6 +1127,8 @@
   .selbar .muted{color:#94a3b8}
   .selbar select{height:24px}
   .ib[disabled]{opacity:.45;cursor:not-allowed}
+  .ib.uclr{border-color:#14532d;color:#86efac}
+  .ib.uclr:hover{background:#3b0d0d;border-color:#ef4444;color:#fca5a5}
   .upd{position:fixed;right:22px;bottom:22px;z-index:2147483001;width:320px;background:#0b1220;color:#e2e8f0;border:1px solid #ff9900;border-radius:12px;box-shadow:0 14px 40px rgba(0,0,0,.5);padding:10px 12px;font-size:12px;animation:upIn .22s ease-out}
   .upd.hide{display:none}
   .upd.done{border-color:#22c55e}
@@ -1261,6 +1264,7 @@
         <div class="ftr">
           <span id="rosterInfo">Roster: —</span>
           <button class="ib sm" data-act="reroster" title="Volver a descargar el Employee Roster">↻ Recargar roster</button>
+          <span id="usedFtr"></span>
           <span class="sp"></span>
           <span id="winInfo"></span>
           <button class="ib sm" data-act="updCheck" title="Revisar si hay una versión nueva en GitHub">⬆ Buscar actualización</button>
@@ -1506,6 +1510,11 @@
       case 'selClear': S.sel.clear(); root.querySelectorAll('[data-pick].sel').forEach(el => el.classList.remove('sel')); renderSelBar(D.lastList || []); break;
       case 'pickVis': pickVisible(); root.querySelectorAll('[data-pick]').forEach(el => el.classList.toggle('sel', S.sel.has(el.dataset.pick))); renderSelBar(D.lastList || []); break;
       case 'hideUsed': S.hideUsed = !S.hideUsed; save(); render(); break;
+      case 'usedVisClear': {
+        const ids = (D.lastList || []).filter(x => isUsed(x.e.id)).map(x => x.e.id);
+        if (ids.length && window.confirm(`¿Quitar la palomita ✓ a los ${ids.length} AA de la lista visible?`)) { setUsed(ids, false); render(); toast(`${ids.length} palomitas quitadas`); }
+        break;
+      }
       case 'usedReset': {
         const n = Object.keys(D.used || {}).length;
         if (n && window.confirm(`¿Quitar las ${n} palomitas de este turno?`)) { setUsed(Object.keys(D.used), false); render(); toast('Marcas reiniciadas'); }
@@ -1884,6 +1893,10 @@
 
     const s = SHIFTS[S.type];
     $('#subT').textContent = `${s.label} · inicio ${ymd(S.date)}${S.manual ? ' (manual)' : ''} · ${S.q ? 'Búsqueda' : deptName()}${S.mgrs.length && !S.q ? ` · ${S.mgrs.length} manager${S.mgrs.length === 1 ? '' : 's'}` : ''} · mostrando ${list.length} de ${base.length} · checadas ${D.att ? hm(new Date(D.att.ts)) : '—'}`;
+    {
+      const nAll = Object.keys(D.used || {}).length, nVis = S.view === 'mgr' ? 0 : (D.lastList || []).filter(x => isUsed(x.e.id)).length;
+      $('#usedFtr').innerHTML = nAll ? `${nVis && nVis < nAll ? `<button class="ib sm uclr" data-act="usedVisClear" title="Quita la ✓ solo a los AA que se ven ahora en la lista (filtro, grupo o búsqueda actual)">✓ Quitar visibles (${nVis})</button> ` : ''}<button class="ib sm uclr" data-act="usedReset" title="Quita todas las palomitas ✓ de este turno">✓ Quitar todas (${nAll})</button>` : '';
+    }
     $('#rosterInfo').textContent = `Roster: ${D.roster.length} AA · cargado ${D.rosterTs ? fmtTs(D.rosterTs) : '—'}`;
     $('#winInfo').textContent = D.att ? `Ventana checadas: ${dt(new Date(D.att.from))} → ${dt(new Date(D.att.to))}` : '';
     $('#fabTxt').innerHTML = `Roster ${S.type === 'N' ? '☾' : '☀'} ${esc(deptShort())} <b>${k.c.checked}</b>/${k.ros} · ${k.pct}%`;
