@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FCLM Roster Dashboard (Turnos N/D)
 // @namespace    https://fclm-portal.amazon.com/
-// @version      1.10.2
+// @version      1.11.0
 // @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
 // @author       datonat
 // @match        https://fclm-portal.amazon.com/*
@@ -18,6 +18,7 @@
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @noframes
 // ==/UserScript==
+// CHANGELOG v1.11.0: TE por día (cargar logins para mañana u otra fecha), botón para copiar Badges, detección de descanso ponderada por HC de la letra y etiqueta NH (New Hire, 0–2 días).
 // CHANGELOG v1.10.2: Botones en la parte inferior para quitar todas las palomitas ✓ del turno (o solo las de la lista visible).
 // CHANGELOG v1.10.1: Cada AA muestra su Badge (en lugar del Employee ID) y se copia con un clic.
 // CHANGELOG v1.10.0: Búsqueda múltiple: pega varios logins / IDs (o una columna de Excel) o carga un .xlsx / .csv y verás exactamente esos AA, con la lista de no encontrados.
@@ -36,7 +37,7 @@
   if (window.top !== window.self) return;
 
   /* ============================== CONFIG ============================== */
-  const VERSION = '1.10.2';
+  const VERSION = '1.11.0';
   const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
   const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
   const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
@@ -59,7 +60,11 @@
   const GROUP_BY = { none: 'Sin agrupar', prog: 'Programado / TE', mgr: 'Manager', status: 'Estado', shift: 'Turno', dept: 'Departamento', area: 'Área Zone RA' };
   const NEW_DAYS = 30;
   // Tiempo extra (TE)
-  const AUTO_REST_THR = 0.20;     // letra con < 20% de check-in = en descanso (si no tiene calendario)
+  // Detección automática de descanso, ponderada por HC de la letra: en letras chicas, pocos TE suben mucho el %
+  const AUTO_REST_STEPS = [[20, 0.55], [40, 0.45], [80, 0.35], [Infinity, 0.25]];   // [HC máximo, umbral]
+  const AUTO_REL = 0.60;          // ...y además por debajo del 60% de la asistencia de la letra más completa del turno
+  const restThr = n => AUTO_REST_STEPS.find(([m]) => n <= m)[1];
+  const NH_DAYS = 2;              // New Hire: 0 a 2 días desde su ingreso
   const AUTO_MIN_N = 5;           // ...y al menos 5 AA en roster
   const AUTO_AFTER_MIN = 60;      // ...y solo después de 60 min de iniciado el turno
   const DEDUCE_DAYS = 14;         // historial para deducir el calendario
@@ -323,7 +328,7 @@
     const tenure = sd ? Math.round((sod(S.date) - sd) / 86400000) : null;
     return {
       e, other, ps, noIn, firstIn: fi ? fi.t : (noIn ? ps[0].t : null), last, st, late, isLate: late != null && late > S.tol,
-      tenure, isNew: tenure != null && tenure < NEW_DAYS,
+      tenure, isNew: tenure != null && tenure < NEW_DAYS, isNH: tenure != null && tenure <= NH_DAYS,
     };
   }
 
@@ -349,19 +354,35 @@
   function schedInfo(code) {
     const cal = getCal(), dow = S.date.getDay();
     if (Array.isArray(cal[code])) return { sched: cal[code].includes(dow), src: 'cal' };
-    const ls = letterStat()[code];
+    const all = letterStat(), ls = all[code];
     const st = new Date(S.date); st.setHours(code[0] === 'N' ? 19 : 7, 0, 0, 0);
-    if (ls && ls.t >= AUTO_MIN_N && Date.now() >= st.getTime() + AUTO_AFTER_MIN * 60000 && ls.k / ls.t < AUTO_REST_THR)
-      return { sched: false, src: 'auto', pct: Math.round(ls.k * 100 / ls.t) };
+    if (ls && ls.t >= AUTO_MIN_N && Date.now() >= st.getTime() + AUTO_AFTER_MIN * 60000) {
+      // Referencia: la letra con mejor asistencia del mismo turno (con al menos 20 AA)
+      let ref = 0;
+      for (const c in all) if (c[0] === code[0] && all[c].t >= 20) ref = Math.max(ref, all[c].k / all[c].t);
+      const pct = ls.k / ls.t, thr = restThr(ls.t);
+      if (pct < thr && (!ref || pct < ref * AUTO_REL))
+        return { sched: false, src: 'auto', pct: Math.round(pct * 100), thr: Math.round(thr * 100), ref: Math.round(ref * 100), n: ls.t };
+      return { sched: true, src: 'auto', pct: Math.round(pct * 100), thr: Math.round(thr * 100), ref: Math.round(ref * 100), n: ls.t };
+    }
     return { sched: true, src: cal[code] === undefined ? 'auto' : 'cal' };
   }
 
   /* ---------- Lista de TE confirmado (por turno) ---------- */
-  const teKey = () => `${S.type}_${iso(S.date)}`;
-  function refreshTE() { D.teList = (store.get('te_' + WH, {})[teKey()]) || []; D.teSet = new Set(D.teList.map(lc)); }
-  function setTE(list) {
+  const teKeyOf = (type, date) => `${type}_${iso(date)}`;
+  const teKey = () => teKeyOf(S.type, S.date);
+  const teListFor = key => (store.get('te_' + WH, {})[key]) || [];
+  function refreshTE() { D.teList = teListFor(teKey()); D.teSet = new Set(D.teList.map(lc)); }
+  // Listas guardadas para hoy en adelante (para mostrarlas en el calendario de TE)
+  function teUpcoming() {
+    const all = store.get('te_' + WH, {}), today = sod(new Date()).getTime() - 86400000;
+    return Object.keys(all).map(k => ({ k, t: k[0], d: parseISO(k.split('_')[1] || ''), n: (all[k] || []).length }))
+      .filter(x => x.d && x.d.getTime() >= today && x.n).sort((a, b) => a.d - b.d || a.t.localeCompare(b.t));
+  }
+  function setTE(list, key) {
+    key = key || teKey();
     const all = store.get('te_' + WH, {});
-    if (list.length) all[teKey()] = list; else delete all[teKey()];
+    if (list.length) all[key] = list; else delete all[key];
     const lim = Date.now() - 7 * 86400000;
     for (const k of Object.keys(all)) { const dd = parseISO(k.split('_')[1] || ''); if (!dd || dd.getTime() < lim) delete all[k]; }
     store.set('te_' + WH, all);
@@ -615,6 +636,7 @@
       if (s === 'late' && !x.isLate) return false;
       if (s === 'noin' && !x.noIn) return false;
       if (s === 'new' && !x.isNew) return false;
+      if (s === 'nh' && !x.isNH) return false;
       if (s === 'other' && !x.other) return false;
       if (s === 'used' && !isUsed(x.e.id)) return false;
       if (S.hideUsed && s !== 'used' && !S.q && isUsed(x.e.id)) return false;
@@ -667,6 +689,13 @@
     const ls = [...new Set(currentList().map(x => x.e.login).filter(Boolean))];
     if (!ls.length) { toast('No hay logins para copiar'); return; }
     copyText(ls.join(comma ? ', ' : '\n'), `${ls.length} logins copiados${comma ? ' (con comas)' : ''}`);
+  }
+
+  function copyBadges(comma) {
+    const list = currentList(), bs = [...new Set(list.map(x => x.e.badge).filter(Boolean))];
+    if (!bs.length) { toast('No hay badges para copiar'); return; }
+    const sin = list.filter(x => !x.e.badge).length;
+    copyText(bs.join(comma ? ', ' : '\n'), `${bs.length} badges copiados${comma ? ' (con comas)' : ''}${sin ? ` · ${sin} AA sin badge` : ''}`);
   }
 
   function pickVisible() {
@@ -767,7 +796,7 @@
     const rows = currentList();
     if (!rows.length) { toast('No hay filas para exportar'); return; }
     const H = ['Fecha inicio turno', 'Turno', 'Shift Pattern', 'Employee ID', 'Login', 'Nombre', 'Manager', 'Tipo empleo', 'Puesto',
-      'Estado', 'Check-in', 'Ultima checada', 'Tipo ultima', 'Min vs inicio', 'Tarde', 'Num checadas', 'Checadas', 'Origen', 'Fecha ingreso', 'Dias antiguedad', 'Nuevo', 'Departamento', 'Dept ID', 'Usado Zone RA', 'Area Zone RA', 'Programado', 'Tiempo extra', 'TE confirmado'];
+      'Estado', 'Check-in', 'Ultima checada', 'Tipo ultima', 'Min vs inicio', 'Tarde', 'Num checadas', 'Checadas', 'Origen', 'Fecha ingreso', 'Dias antiguedad', 'Nuevo', 'Departamento', 'Dept ID', 'Usado Zone RA', 'Area Zone RA', 'Programado', 'Tiempo extra', 'TE confirmado', 'New Hire', 'Badge'];
     const q = csvq;
     const lines = [H.join(',')];
     for (const x of rows) {
@@ -777,7 +806,7 @@
         x.late == null ? '' : x.late, x.isLate ? 'Si' : (x.noIn ? 'Falta In' : 'No'), x.ps.length,
         x.ps.map(p => `${p.type} ${hm(p.t)}`).join(' | '), x.other ? 'Otro turno' : 'Roster',
         x.e.start || '', x.tenure == null ? '' : x.tenure, x.isNew ? 'Si' : 'No', deptLabel(x.e), x.e.dept || '', isUsed(x.e.id) ? 'Si' : 'No', (usedInfo(x.e.id) || {}).a || '',
-        x.sched === false ? 'No' : 'Si', x.te ? 'Si' : 'No', x.teConf ? (x.teNoShow ? 'No show' : 'Si') : '',
+        x.sched === false ? 'No' : 'Si', x.te ? 'Si' : 'No', x.teConf ? (x.teNoShow ? 'No show' : 'Si') : '', x.isNH ? 'Si' : 'No', x.e.badge || '',
       ].map(q).join(','));
     }
     download(lines, S.q ? 'Busqueda' : 'Roster_' + deptShort());
@@ -902,7 +931,7 @@
     }).join('');
     $('#calBox').innerHTML = `<h3>📅 Calendario de turnos · ${SHIFTS[P].label}</h3>
       <p class="mh">Marca qué días <b>inicia</b> turno cada letra (la noche cuenta el día en que empieza). En sus días de descanso, la letra no cuenta en el HC programado ni como falta: solo aparecen como <b>TE</b> quienes checaron.<br>
-      Letras en <b>Auto</b> usan la detección: si después de ${AUTO_AFTER_MIN} min de iniciado el turno checó menos del ${Math.round(AUTO_REST_THR * 100)}% de la letra, se toma como descanso. Hoy es <b>${DOW[today]} ${ymd(S.date)}</b>.</p>
+      Letras en <b>Auto</b> usan la detección: si después de ${AUTO_AFTER_MIN} min de iniciado el turno su asistencia queda bajo un umbral que depende de su HC (≤20 AA: 55% · ≤40: 45% · ≤80: 35% · más: 25%) y además por debajo del 60% de la letra más completa, se toma como descanso. Hoy es <b>${DOW[today]} ${ymd(S.date)}</b>.</p>
       <table class="caltb"><thead><tr><th style="text-align:left">Letra</th>${DOW.map((d, i) => `<th class="${i === today ? 'today' : ''}">${d}</th>`).join('')}<th>Modo</th><th>Rápido</th></tr></thead><tbody>${rows}</tbody></table>
       <div class="mft">
         <button class="ib" data-act="calDeduce" title="Lee la asistencia de los últimos ${DEDUCE_DAYS} turnos de ${SHIFTS[P].label} y propone los días de cada letra">🔍 Deducir de los últimos ${DEDUCE_DAYS} días</button>
@@ -953,19 +982,47 @@
     renderCal(fail ? `Propuesta lista (${fail} día(s) no se pudieron leer). Revisa y guarda.` : 'Propuesta lista: revisa y guarda. El % es la asistencia promedio de ese día.');
   }
 
-  function openTE() {
+  function openTE(type, date) {
     refreshTE();
-    $('#teBox').innerHTML = `<h3>📋 TE confirmado · ${SHIFTS[S.type].label} ${ymd(S.date)}</h3>
-      <p class="mh">Pega los logins (o Employee ID / badge) de quienes aceptaron tiempo extra en este turno: uno por línea, con coma o espacio.<br>
-      Verás <b>No show TE</b> (confirmó y no checó) y <b>TE sin confirmar</b> (checó en su descanso sin estar en la lista). La lista se guarda solo para este turno.</p>
-      <textarea id="teTA" spellcheck="false" placeholder="login1&#10;login2&#10;login3">${esc(D.teList.join('\n'))}</textarea>
-      <div class="mft"><span id="teMsg" style="color:#94a3b8">${D.teList.length ? D.teList.length + ' logins guardados' : 'Sin lista para este turno'}</span>
-        <span class="sp" style="flex:1"></span>
-        <button class="ib" data-act="teClear" ${D.teList.length ? '' : 'disabled'}>🗑 Borrar lista</button>
-        <button class="ib" data-act="teClose">Cancelar</button>
-        <button class="ib pri" data-act="teSave">Guardar</button></div>`;
+    D.teEdit = { type: type || S.type, date: date ? sod(date) : sod(S.date) };
+    renderTE(true);
     $('#teM').classList.remove('hide');
-    setTimeout(() => $('#teTA').focus(), 0);
+  }
+  function renderTE(focus) {
+    const E = D.teEdit, key = teKeyOf(E.type, E.date), list = teListFor(key);
+    const cur = teKey(), isCur = key === cur;
+    const fmtD = d => `${DOW[d.getDay()]} ${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
+    const next = detectShift(), tomorrow = addDays(sod(S.date), 1);
+    const up = teUpcoming();
+    E.saved = list.join('\n');
+    $('#teBox').innerHTML = `<h3>📋 TE confirmado por día</h3>
+      <p class="mh">Elige el turno y el día, pega los logins (o Employee ID / badge) de quienes aceptaron tiempo extra y guarda. Puedes cargar la lista <b>con anticipación</b> (por ejemplo para mañana): se aplica sola cuando llegue ese turno.<br>
+      En ese turno verás <b>TE ✓</b>, <b>No show TE</b> (confirmó y no checó) y <b>TE sin confirmar</b> (checó en su descanso sin estar en la lista).</p>
+      <div class="tesel">
+        <div class="seg"><button data-tet="D" class="${E.type === 'D' ? 'on' : ''}">☀ Día</button><button data-tet="N" class="${E.type === 'N' ? 'on' : ''}">☾ Noche</button></div>
+        <input type="date" id="teDate" value="${iso(E.date)}" title="Fecha de INICIO del turno (la noche cuenta el día en que empieza)">
+        <button class="ib sm" data-act="teToday" title="Turno que estás viendo en el panel">Turno actual</button>
+        <button class="ib sm" data-act="teTomorrow" title="Mismo tipo de turno, día siguiente">Mañana</button>
+        <span class="tecur ${isCur ? 'on' : ''}">${SHIFTS[E.type].label} ${fmtD(E.date)}${isCur ? ' · turno actual' : E.date > sod(S.date) ? ' · próximo' : ''}</span>
+      </div>
+      ${up.length ? `<div class="teup"><span>Listas guardadas:</span>${up.map(x => `<button class="ib sm ${x.k === key ? 'on' : ''}" data-tek="${x.k}" title="Editar esta lista">${x.t === 'N' ? '☾' : '☀'} ${fmtD(x.d)} · ${x.n}</button>`).join('')}</div>` : ''}
+      <textarea id="teTA" spellcheck="false" placeholder="login1&#10;login2&#10;login3">${esc(E.saved)}</textarea>
+      <div class="mft"><span id="teMsg" style="color:#94a3b8">${list.length ? list.length + ' logins guardados para este día' : 'Sin lista para este día'}</span>
+        <span class="sp" style="flex:1"></span>
+        <button class="ib" data-act="teClear" ${list.length ? '' : 'disabled'}>🗑 Borrar lista</button>
+        <button class="ib" data-act="teClose">Cerrar</button>
+        <button class="ib pri" data-act="teSave" title="Ctrl+Enter">Guardar</button></div>`;
+    if (focus) setTimeout(() => { const t = $('#teTA'); if (t) t.focus(); }, 0);
+  }
+  // Cambiar de día/turno en el modal: avisa si hay cambios sin guardar
+  function teSwitch(type, date) {
+    const ta = $('#teTA'), E = D.teEdit;
+    if (ta && ta.value.trim() !== (E.saved || '').trim() && !window.confirm('Tienes cambios sin guardar en esta lista. ¿Cambiar de día sin guardar?')) {
+      const di = $('#teDate'); if (di) di.value = iso(E.date);
+      return;
+    }
+    E.type = type; E.date = sod(date);
+    renderTE(true);
   }
   function saveTEFromUI() {
     const toks = $('#teTA').value.split(/[\s,;]+/).map(t => t.trim()).filter(Boolean);
@@ -973,11 +1030,13 @@
     for (const e of D.roster) { [e.login, e.id, e.badge].forEach(v => { if (v) idx.set(lc(v), e.login); }); }
     const out = [], miss = [];
     for (const t of toks) { const l = idx.get(lc(t)); if (l) { if (!out.includes(l)) out.push(l); } else miss.push(t); }
-    setTE(out);
-    $('#teM').classList.add('hide');
+    const E = D.teEdit, key = teKeyOf(E.type, E.date);
+    setTE(out, key);
     render();
-    toast(`TE confirmado: ${out.length} AA${miss.length ? ` · ${miss.length} no encontrados en roster` : ''}`);
-    if (miss.length) console.warn('[FRD] TE no encontrados en roster:', miss);
+    renderTE(false);
+    const m = $('#teMsg');
+    if (m) m.innerHTML = `✓ Guardado: ${out.length} AA para ${SHIFTS[E.type].label} ${ymd(E.date)}${miss.length ? ` · <span style="color:#fbbf24" title="${esc(miss.join(', '))}">${miss.length} no encontrados en roster: ${esc(miss.slice(0, 5).join(', '))}${miss.length > 5 ? '…' : ''}</span>` : ''}`;
+    toast(`TE guardado: ${out.length} AA · ${SHIFTS[E.type].label} ${ymd(E.date)}`);
   }
 
   /* ============================== UI ============================== */
@@ -1186,6 +1245,13 @@
   .caltb td.today{background:#14203a}
   .caltb .pc{display:block;font-size:9.5px;color:#64748b;margin-top:1px}
   .caltb .st{font-size:11px;color:#94a3b8;white-space:nowrap}
+  .tag.nh{color:#fed7aa;border-color:#c2410c;background:#3a1a06;font-weight:800}
+  .tesel{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+  .tesel input[type=date]{height:28px}
+  .tecur{font-weight:800;color:#ddd6fe;background:#241445;border:1px solid #5b21b6;border-radius:999px;padding:2px 10px}
+  .tecur.on{color:#ffcf87;background:#231a0b;border-color:#5a4520}
+  .teup{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px;color:#94a3b8;font-size:11.5px}
+  .teNext{background:#5b21b6;color:#fff;border-radius:999px;padding:0 6px;font-size:10px;margin-left:3px}
   .mbox textarea{width:100%;min-height:150px;background:#111a2e;border:1px solid #2b3a55;color:#e2e8f0;border-radius:8px;padding:8px;font-family:Consolas,monospace;font-size:12px;resize:vertical;outline:none}
   .mbox textarea:focus{border-color:#ff9900}
   .tag.new{color:#67e8f9;border-color:#155e75;background:#082f3a;font-weight:700}
@@ -1217,6 +1283,7 @@
           <button class="ib" data-act="refresh" title="Actualizar checadas ahora">⟳ Actualizar</button>
           <button class="ib" data-act="selMode" id="selB" title="Seleccionar varios AA para copiar sus logins (Zone RA)">☑ Seleccionar</button>
           <button class="ib" data-act="logins" title="Copiar logins de la lista filtrada (Shift+clic = separados por coma)">⧉ Logins</button>
+          <button class="ib" data-act="badges" title="Copiar badges de la lista filtrada (Shift+clic = separados por coma)">🪪 Badges</button>
           <button class="ib pri" data-act="csv" title="Exportar a CSV lo que está filtrado (en vista Managers exporta el resumen)">⇩ CSV</button>
           <button class="ib" data-act="min" title="Minimizar (Alt+R)">—</button>
         </div>
@@ -1319,6 +1386,7 @@
       if (tp === 'keydown' && ev.key === 'Escape') { ev.preventDefault(); $('#teM').classList.add('hide'); }
       if (tp === 'keydown' && ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); saveTEFromUI(); }
     }, true));
+    root.addEventListener('change', ev => { if (ev.target && ev.target.id === 'teDate' && ev.target.value) teSwitch(D.teEdit.type, parseISO(ev.target.value)); });
     $('#calM').addEventListener('mousedown', ev => { if (ev.target.id === 'calM') $('#calM').classList.add('hide'); });
     $('#teM').addEventListener('mousedown', ev => { if (ev.target.id === 'teM') $('#teM').classList.add('hide'); });
     // Campo Área (barra de selección): se re-dibuja, por eso se escucha en el shadow root
@@ -1403,7 +1471,7 @@
   }
 
   function onClick(ev) {
-    const t = ev.target.closest('[data-act],[data-type],[data-view],[data-letter],[data-kpi],[data-copy],[data-preset],[data-mgr],[data-dept],[data-unuse],[data-pick],[data-gtog],[data-gsel],[data-gcopy],[data-fclr],[data-calp]');
+    const t = ev.target.closest('[data-act],[data-type],[data-view],[data-letter],[data-kpi],[data-copy],[data-preset],[data-mgr],[data-dept],[data-unuse],[data-pick],[data-gtog],[data-gsel],[data-gcopy],[data-fclr],[data-calp],[data-tet],[data-tek]');
     if (!t) return;
     const d = t.dataset;
     if (d.copy !== undefined) {
@@ -1418,6 +1486,8 @@
     }
     if (d.unuse) { setUsed([d.unuse], false); toast('Marca quitada'); render(); return; }
     if (d.fclr) { clearFilter(d.fclr); save(); render(); return; }
+    if (d.tet) { if (d.tet !== D.teEdit.type) teSwitch(d.tet, D.teEdit.date); return; }
+    if (d.tek) { teSwitch(d.tek[0], parseISO(d.tek.split('_')[1])); return; }
     if (d.calp) {
       D.calDraft[d.calp] = d.v === 'front' ? [0, 1, 2, 3] : d.v === 'back' ? [4, 5, 6] : null;
       renderCal(); return;
@@ -1499,7 +1569,14 @@
       case 'teOpen': openTE(); break;
       case 'teClose': $('#teM').classList.add('hide'); break;
       case 'teSave': saveTEFromUI(); break;
-      case 'teClear': setTE([]); $('#teM').classList.add('hide'); render(); toast('Lista de TE borrada'); break;
+      case 'teClear': {
+        const E = D.teEdit;
+        if (window.confirm(`¿Borrar la lista de TE de ${SHIFTS[E.type].label} ${ymd(E.date)}?`)) { setTE([], teKeyOf(E.type, E.date)); render(); renderTE(true); toast('Lista de TE borrada'); }
+        break;
+      }
+      case 'teToday': teSwitch(S.type, S.date); break;
+      case 'teTomorrow': teSwitch(D.teEdit.type, addDays(D.teEdit.date, 1)); break;
+      case 'badges': copyBadges(ev.shiftKey); break;
       case 'planCsv': exportPlanCSV(); break;
       case 'more': S.more = !S.more; save(); syncCtl(); break;
       case 'freset': ['letters', 'dept', 'mgrs', 'status', 'q', 'hideUsed', 'others'].forEach(clearFilter); save(); render(); toast('Filtros restablecidos'); break;
@@ -1627,14 +1704,14 @@
       const s = stats[L] || { t: 0, k: 0 }, pct = s.t ? Math.round(s.k * 100 / s.t) : 0, on = S.letters.includes(L);
       const si = schedInfo(P + L);
       if (!si.sched) {
-        return `<div class="chip rest ${on ? 'on' : ''}" data-letter="${esc(L)}" title="${P}${esc(L)} descansa hoy (${si.src === 'cal' ? 'calendario' : 'detectado automáticamente: ' + pct + '% de asistencia'}). Solo cuentan como TE quienes checaron; los demás no son falta.">
+        return `<div class="chip rest ${on ? 'on' : ''}" data-letter="${esc(L)}" title="${P}${esc(L)} descansa hoy (${si.src === 'cal' ? 'calendario' : `detectado automáticamente: ${si.pct}% de asistencia, por debajo del umbral de ${si.thr}% para ${si.n} AA${si.ref ? ` y del ${Math.round(si.ref * AUTO_REL)}% (60% de la letra más completa, ${si.ref}%)` : ''}`}). Solo cuentan como TE quienes checaron; los demás no son falta.">
           <span class="c">${P}${esc(L)}</span><span class="n">TE ${s.k}</span><div class="rtag">🛌 descanso${si.src === 'auto' ? ' · auto' : ''}</div></div>`;
       }
-      return `<div class="chip ${on ? 'on' : ''}" data-letter="${esc(L)}" title="${P}${esc(L)} programado hoy${si.src === 'cal' ? ' (calendario)' : ''}: ${s.k} con check-in de ${s.t} en roster (${pct}%)">
+      return `<div class="chip ${on ? 'on' : ''}" data-letter="${esc(L)}" title="${P}${esc(L)} programado hoy${si.src === 'cal' ? ' (calendario)' : si.thr ? ` (auto: ${si.pct}% ≥ umbral ${si.thr}% para ${si.n} AA, o cerca de la letra más completa)` : ''}: ${s.k} con check-in de ${s.t} en roster (${pct}%)">
         <span class="c">${P}${esc(L)}</span><span class="n">${s.k}/${s.t}</span><div class="bar"><i style="width:${pct}%"></i></div></div>`;
     }).join('') + `<div class="chipAct"><button class="ib sm" data-preset="def">Base (6)</button><button class="ib sm" data-preset="all">Todos</button>
       <button class="ib sm" data-act="calOpen" title="Qué días trabaja cada letra">📅 Calendario</button>
-      <button class="ib sm ${D.teSet.size ? 'on' : ''}" data-act="teOpen" title="Logins que aceptaron tiempo extra en este turno">📋 TE confirmado${D.teSet.size ? ' (' + D.teSet.size + ')' : ''}</button></div>`;
+      <button class="ib sm ${D.teSet.size ? 'on' : ''}" data-act="teOpen" title="Cargar logins que aceptaron tiempo extra, para este turno u otro día">📋 TE confirmado${D.teSet.size ? ' (' + D.teSet.size + ')' : ''}${(() => { const n = teUpcoming().filter(x => x.k !== teKey() && x.d >= sod(S.date)).length; return n ? ` <span class="teNext" title="Listas guardadas para próximos turnos">+${n} día${n === 1 ? '' : 's'}</span>` : ''; })()}</button></div>`;
   }
 
   function renderKpis(base) {
@@ -1642,7 +1719,7 @@
     const cnt = f => base.filter(f).length;
     const c = {
       all: base.length, checked: cnt(x => x.firstIn), none: cnt(x => x.st === 'none'), in: cnt(x => x.st === 'in'),
-      out: cnt(x => x.st === 'out'), left: cnt(x => x.st === 'left'), late: cnt(x => x.isLate), noin: cnt(x => x.noIn), nw: cnt(x => x.isNew), used: cnt(x => isUsed(x.e.id)), other: cnt(x => x.other),
+      out: cnt(x => x.st === 'out'), left: cnt(x => x.st === 'left'), late: cnt(x => x.isLate), noin: cnt(x => x.noIn), nw: cnt(x => x.isNew), nh: cnt(x => x.isNH), used: cnt(x => isUsed(x.e.id)), other: cnt(x => x.other),
       prog: cnt(x => x.sched && !x.other), te: cnt(x => x.te && x.firstIn), tens: cnt(x => x.teNoShow), tenc: cnt(x => x.te && x.firstIn && !x.teConf),
     };
     c.checked = cnt(x => x.firstIn && !x.te); c.none = cnt(x => x.st === 'none' && !x.te);
@@ -1650,7 +1727,7 @@
     const K = [
       ['all', `HC programado ${deptShort()}`, '', c.prog], ['checked', 'Con check-in', 'green', c.checked], ['none', 'Faltas', 'red', c.none],
       ['in', 'En piso', 'green', c.in], ['out', 'Fuera / break', 'amber', c.out], ['left', 'Salieron', 'gray', c.left],
-      ['late', `Tarde (>${S.tol} min)`, 'red', c.late], ['noin', 'Falta In', 'amber', c.noin], ['new', `Nuevos (<${NEW_DAYS}d)`, 'cyan', c.nw],
+      ['late', `Tarde (>${S.tol} min)`, 'red', c.late], ['noin', 'Falta In', 'amber', c.noin], ['new', `Nuevos (<${NEW_DAYS}d)`, 'cyan', c.nw], ...(c.nh ? [['nh', `NH (0–${NH_DAYS}d)`, 'amber', c.nh]] : []),
     ];
     if (c.te || D.teSet.size) K.push(['te', 'TE presentes', 'violet', c.te]);
     if (D.teSet.size) K.push(['tens', 'No show TE', 'red', c.tens], ['tenc', 'TE sin confirmar', 'amber', c.tenc]);
@@ -1663,7 +1740,9 @@
   }
 
   const deptTag = e => { const d = deptInfo(e); return d ? `<span class="tag ${d.cls}" title="Dept ${esc(e.dept)}${e.job ? ' · ' + esc(e.job) : ''}">${d.short}</span>` : (e.dept ? `<span class="tag" title="Dept ${esc(e.dept)}">${esc(e.dept)}</span>` : ''); };
-  const newTag = x => x.isNew ? `<span class="tag new" title="Ingreso: ${esc(x.e.start)}">Nuevo · ${Math.max(0, x.tenure)}d</span>` : '';
+  const newTag = x => x.isNH
+    ? `<span class="tag nh" title="New Hire / periodo de curso · ingreso: ${esc(x.e.start)}">NH · ${Math.max(0, x.tenure)}d</span>`
+    : x.isNew ? `<span class="tag new" title="Ingreso: ${esc(x.e.start)}">Nuevo · ${Math.max(0, x.tenure)}d</span>` : '';
 
   function mgrHTML(all) {
     const list = mgrStats(all);
@@ -1754,7 +1833,7 @@
   }
 
   /* ---------- Barra de filtros activos ---------- */
-  const ST_LABEL = { te: 'TE presentes', tens: 'No show TE', tenc: 'TE sin confirmar', checked: 'Con check-in', none: 'Faltas', in: 'En piso', out: 'Fuera / break', left: 'Salieron', late: 'Tarde', noin: 'Falta In', new: 'Nuevos', other: 'Otros turnos', used: '✓ Ya usados' };
+  const ST_LABEL = { te: 'TE presentes', tens: 'No show TE', tenc: 'TE sin confirmar', checked: 'Con check-in', none: 'Faltas', in: 'En piso', out: 'Fuera / break', left: 'Salieron', late: 'Tarde', noin: 'Falta In', new: 'Nuevos', nh: 'NH (New Hire)', other: 'Otros turnos', used: '✓ Ya usados' };
   const sameLetters = () => S.letters.slice().sort().join() === DEFAULT_LETTERS.slice().sort().join();
   function activeFilters() {
     const P = [];
