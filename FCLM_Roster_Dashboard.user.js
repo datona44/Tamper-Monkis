@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FCLM Roster Dashboard (Turnos N/D)
 // @namespace    https://fclm-portal.amazon.com/
-// @version      1.11.0
+// @version      1.12.0
 // @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
 // @author       datonat
 // @match        https://fclm-portal.amazon.com/*
@@ -18,6 +18,7 @@
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @noframes
 // ==/UserScript==
+// CHANGELOG v1.12.0: Interfaz simplificada: vistas rápidas (Faltas, Disponibles, TE, Nuevos), 4 indicadores fijos y alertas solo cuando hay; calendario oficial incluido para todos; TE desde Excel; menú Copiar único; botón ❓ Ayuda; tolerancia 10 min.
 // CHANGELOG v1.11.0: TE por día (cargar logins para mañana u otra fecha), botón para copiar Badges, detección de descanso ponderada por HC de la letra y etiqueta NH (New Hire, 0–2 días).
 // CHANGELOG v1.10.2: Botones en la parte inferior para quitar todas las palomitas ✓ del turno (o solo las de la lista visible).
 // CHANGELOG v1.10.1: Cada AA muestra su Badge (en lugar del Employee ID) y se copia con un clic.
@@ -37,7 +38,7 @@
   if (window.top !== window.self) return;
 
   /* ============================== CONFIG ============================== */
-  const VERSION = '1.11.0';
+  const VERSION = '1.12.0';
   const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
   const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
   const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
@@ -69,7 +70,16 @@
   const AUTO_AFTER_MIN = 60;      // ...y solo después de 60 min de iniciado el turno
   const DEDUCE_DAYS = 14;         // historial para deducir el calendario
   const DEDUCE_THR = 0.40;        // un día cuenta como laboral si asistió >= 40% de la letra
-  const DOW = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];                                       // AA "Nuevo" si ingresó hace menos de N días
+  const DOW = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
+  // Calendario OFICIAL por letra (día en que INICIA el turno · 0=Dom … 6=Sáb).
+  // TLC1: deducido de la asistencia real del 06 al 19 dic 2026. Llega a todos con la actualización de GitHub;
+  // si alguien lo cambia en 📅 Calendario, el ajuste queda solo en su navegador.
+  const OFFICIAL_CAL = {
+    TLC1: {
+      NA: [0, 1, 2, 3], NB: [3, 4, 5, 6], NJ: [0, 1, 2, 4], NR: [0, 1, 2, 5], NX: [1, 4, 5, 6], N5: [2, 4, 5, 6], NC: [1, 2, 4, 5],
+      DA: [0, 1, 2, 3], DB: [3, 4, 5, 6], DJ: [0, 1, 2, 4], DR: [0, 1, 2, 5], DX: [1, 4, 5, 6], D5: [2, 4, 5, 6], DC: [1, 2, 4, 5], DE: [1, 2, 3, 4, 5],
+    },
+  };                                       // AA "Nuevo" si ingresó hace menos de N días
   // [offsetDía, hora, minuto] relativo a la FECHA DE INICIO del turno
   const SHIFTS = {
     D: { label: 'Día',   end: [0, 19, 0], qs: [0, 5, 30],  qe: [0, 19, 30] },
@@ -102,12 +112,17 @@
   const DEF = {
     min: false, x: null, y: 70, w: 1080, h: 700,
     letters: DEFAULT_LETTERS.slice(), status: 'all', sort: 'name', view: 'grid',
-    others: false, auto: true, tol: 5, dept: 'ops', hideUsed: false, sep: 'nl', group: 'none', more: false, area: '',
+    others: false, auto: true, tol: 10, dept: 'ops', hideUsed: false, sep: 'nl', group: 'none', more: false, area: '',
   };
   const S = Object.assign({}, DEF, store.get('ui', {}), { type: 'D', date: new Date(), manual: false, mgrs: [], q: '', selMode: false, sel: new Set(), collapsed: new Set() });
+  { // Migración a v1.12: tolerancia 10 min, sin vista Mgr (ahora "Agrupar por manager"), sin "otros turnos"
+    const u = store.get('ui', {});
+    if (Object.keys(u).length && (u.cfgV || 0) < 2) { if (S.tol === 5) S.tol = 10; if (S.view === 'mgr') { S.view = 'grid'; S.group = 'mgr'; } }
+    S.cfgV = 2; S.others = false; if (S.copyKind !== 'badge') S.copyKind = 'login';
+  }
   const save = () => store.set('ui', {
     min: S.min, x: S.x, y: S.y, w: S.w, h: S.h, letters: S.letters, status: S.status,
-    sort: S.sort, view: S.view, others: S.others, auto: S.auto, tol: S.tol, dept: S.dept, hideUsed: S.hideUsed, sep: S.sep, group: S.group, more: S.more, area: S.area,
+    sort: S.sort, view: S.view, others: S.others, auto: S.auto, tol: S.tol, dept: S.dept, hideUsed: S.hideUsed, sep: S.sep, group: S.group, more: S.more, area: S.area, cfgV: S.cfgV, copyKind: S.copyKind,
   });
   const D = { roster: [], rosterTs: 0, byId: new Map(), att: null, attMap: new Map(), loaded: false, reqId: 0 };
 
@@ -334,8 +349,13 @@
 
   /* ---------- Tiempo extra: calendario por letra + detección automática ---------- */
   const lc = v => String(v || '').trim().toLowerCase();
-  function getCal() { if (!D.cal) D.cal = store.get('cal_' + WH, {}); return D.cal; }
-  function saveCal(cal) { D.cal = cal; store.set('cal_' + WH, cal); }
+  const offCal = () => OFFICIAL_CAL[WH] || {};
+  function getCal() {
+    if (!D.cal) { D.calLocal = store.get('cal_' + WH, {}); D.cal = Object.assign({}, offCal(), D.calLocal); }
+    return D.cal;
+  }
+  function saveCal(local) { store.set('cal_' + WH, local); D.cal = null; getCal(); }
+  const calSrc = c => (getCal(), D.calLocal && c in D.calLocal) ? 'local' : (c in offCal() ? 'oficial' : 'auto');
   function letterStat() {
     const key = `${S.type}_${iso(S.date)}_${D.att ? D.att.ts : 0}_${D.rosterTs}`;
     if (D._lsKey === key) return D._ls;
@@ -365,7 +385,7 @@
         return { sched: false, src: 'auto', pct: Math.round(pct * 100), thr: Math.round(thr * 100), ref: Math.round(ref * 100), n: ls.t };
       return { sched: true, src: 'auto', pct: Math.round(pct * 100), thr: Math.round(thr * 100), ref: Math.round(ref * 100), n: ls.t };
     }
-    return { sched: true, src: cal[code] === undefined ? 'auto' : 'cal' };
+    return { sched: true, src: 'auto' };
   }
 
   /* ---------- Lista de TE confirmado (por turno) ---------- */
@@ -637,6 +657,8 @@
       if (s === 'noin' && !x.noIn) return false;
       if (s === 'new' && !x.isNew) return false;
       if (s === 'nh' && !x.isNH) return false;
+      if (s === 'avail' && !(x.st === 'in' && !isUsed(x.e.id))) return false;
+      if (s === 'teall' && !x.te) return false;
       if (s === 'other' && !x.other) return false;
       if (s === 'used' && !isUsed(x.e.id)) return false;
       if (S.hideUsed && s !== 'used' && !S.q && isUsed(x.e.id)) return false;
@@ -737,7 +759,6 @@
       <button class="ib sm ${S.hideUsed ? 'on' : ''}" data-act="hideUsed" title="Ocultar de la lista a los AA ya usados">${S.hideUsed ? '👁 Mostrar usados' : '🙈 Ocultar usados'}</button>
       <button class="ib sm" data-act="pickVis" title="Seleccionar todos los de la lista que no están usados">☑ Visibles</button>
       <button class="ib sm" data-act="selClear" ${S.sel.size ? '' : 'disabled'} title="Limpiar selección">✕ Limpiar</button>
-      <button class="ib sm" data-act="usedReset" ${used ? '' : 'disabled'} title="Quitar todas las palomitas de este turno">↺ Marcas</button>
       <button class="ib sm" data-act="planCsv" ${used ? '' : 'disabled'} title="Exportar el plan de este turno: a qué área fue cada AA y a qué hora">📋 CSV del plan</button>
       <button class="ib pri" data-act="selCopy" ${S.sel.size ? '' : 'disabled'} title="Enter en el campo Área también copia">${esc(copyLabel())}</button>`;
     if (keep) { const i = $('#areaI'); i.focus(); try { i.setSelectionRange(keep[0], keep[1]); } catch (e) { /* ok */ } }
@@ -903,6 +924,25 @@
       ${list.length ? `<ul>${list.map(n => `<li><b>v${esc(n.v)}</b> ${esc(n.t)}</li>`).join('')}</ul>` : ''}`, 'done', 9000);
   }
 
+  /* ============================== AYUDA ============================== */
+  const HELP = [
+    ['1 · Elige turno y área', `Arriba eliges <b>☀ Día / ☾ Noche</b> y la fecha (<b>⏱ Auto</b> pone el turno actual), y el departamento: <b>Operaciones</b> = Inbound + Outbound.<br>Los botones <b>NA, NB…</b> prenden o apagan letras. Las que <b>descansan hoy</b> se ven punteadas 🛌: no cuentan como faltas.`],
+    ['2 · Vistas rápidas e indicadores', `Con un clic: <b>👥 Todos · ❌ Faltas · ✅ Disponibles · ⏱ TE · 🆕 Nuevos</b>.<br>A la derecha: <b>HC programado, Presentes, Faltas y % de asistencia</b>. Las <b>alertas</b> en color (Tarde, Falta In, No show TE…) solo aparecen cuando hay alguna; un clic las filtra.`],
+    ['3 · Busca a quien sea', `Escribe <b>nombre, login o badge</b> y Enter. Para varios: <b>pega una columna de Excel</b> o <b>arrastra un .xlsx / .csv</b> al buscador (o 📂). Verás solo esos AA y cuáles no se encontraron.<br><b>👤 Managers</b> filtra por uno o varios managers. La barra de <b>Filtros</b> muestra lo activo y <b>↺ Restablecer</b> lo limpia.`],
+    ['4 · Arma tu plan en Zone RA', `Activa <b>☑ Seleccionar</b>, da clic en las tarjetas (o <b>☑ Visibles</b>), escribe el <b>📍 Área</b> y da <b>Copiar</b>. Pega en Zone RA.<br>Cada AA queda con <b>✓ Área</b> para no repetirlo. Abajo: <b>✓ Quitar todas</b> o <b>Quitar visibles</b>. <b>📋 CSV del plan</b> exporta quién fue a dónde.`],
+    ['5 · Tiempo extra, calendario y reportes', `<b>📋 TE confirmado</b>: pega o carga en Excel los logins que aceptaron TE, para hoy o <b>mañana</b>; verás <b>No show TE</b>.<br><b>📅 Calendario</b>: qué días trabaja cada letra (viene el oficial).<br><b>⧉ Copiar ▾</b> logins o badges · <b>⇩ CSV</b> la lista · <b>⚙ Más</b>: orden, agrupar (por manager, estado…) y tolerancia.`],
+  ];
+  function openHelp(i) { D.helpI = i || 0; renderHelp(); $('#helpM').classList.remove('hide'); store.set('helpSeen', 1); }
+  function renderHelp() {
+    const i = D.helpI, [t, h] = HELP[i];
+    $('#helpBox').innerHTML = `<h3>❓ Roster por turno · ${esc(t)}</h3><div class="htx">${h}</div>
+      <div class="mft"><span class="hdots">${HELP.map((_, k) => `<i class="${k === i ? 'on' : ''}"></i>`).join('')}</span><span class="sp" style="flex:1"></span>
+        ${i ? '<button class="ib" data-act="helpPrev">← Anterior</button>' : ''}
+        ${i < HELP.length - 1 ? '<button class="ib pri" data-act="helpNext">Siguiente →</button>' : '<button class="ib pri" data-act="helpClose">¡Listo!</button>'}
+        <button class="ib" data-act="helpClose" title="Cerrar">✕</button></div>`;
+  }
+  const maybeHelp = () => { if (!S.min && !store.get('helpSeen', 0)) setTimeout(() => { if (root && $('#helpM').classList.contains('hide')) openHelp(0); }, 1500); };
+
   /* ============================== MODALES TE ============================== */
   function calLetters() {
     const P = S.type, set = new Set(DEFAULT_LETTERS);
@@ -926,17 +966,19 @@
         const on = d ? d.includes(i) : false, p = pc && pc[c] ? pc[c][i] : null;
         return `<td class="${i === today ? 'today' : ''}"><input type="checkbox" data-cal="${c}" data-dow="${i}" ${on ? 'checked' : ''} ${d ? '' : 'disabled'}>${p != null ? `<span class="pc" title="Asistencia promedio de ${c} en ${nm}">${p}%</span>` : ''}</td>`;
       }).join('')}
-        <td class="st">${d ? '📅 calendario' : `🤖 auto (hoy: ${si.sched ? 'programado' : 'descanso'})`}</td>
+        <td class="st">${d ? (calSrc(c) === 'local' ? '📅 ajuste local' : calSrc(c) === 'oficial' ? '📅 oficial' : '📅 calendario') : `🤖 auto (hoy: ${si.sched ? 'programado' : 'descanso'})`}</td>
         <td style="white-space:nowrap"><button class="ib sm" data-calp="${c}" data-v="front" title="Front: Dom–Mié">F</button> <button class="ib sm" data-calp="${c}" data-v="back" title="Back: Jue–Sáb">B</button> <button class="ib sm" data-calp="${c}" data-v="auto" title="Sin calendario: detección automática">Auto</button></td></tr>`;
     }).join('');
     $('#calBox').innerHTML = `<h3>📅 Calendario de turnos · ${SHIFTS[P].label}</h3>
-      <p class="mh">Marca qué días <b>inicia</b> turno cada letra (la noche cuenta el día en que empieza). En sus días de descanso, la letra no cuenta en el HC programado ni como falta: solo aparecen como <b>TE</b> quienes checaron.<br>
+      <p class="mh"><b>${Object.keys(offCal()).length ? `El calendario oficial de ${esc(WH)} viene incluido en el script` : 'Sin calendario oficial para este sitio'}</b>: llega a todos con la actualización. Si cambias algo aquí, el ajuste es solo para tu navegador (usa 📤 para enviarlo y oficializarlo).<br>Marca qué días <b>inicia</b> turno cada letra (la noche cuenta el día en que empieza). En sus días de descanso, la letra no cuenta en el HC programado ni como falta: solo aparecen como <b>TE</b> quienes checaron.<br>
       Letras en <b>Auto</b> usan la detección: si después de ${AUTO_AFTER_MIN} min de iniciado el turno su asistencia queda bajo un umbral que depende de su HC (≤20 AA: 55% · ≤40: 45% · ≤80: 35% · más: 25%) y además por debajo del 60% de la letra más completa, se toma como descanso. Hoy es <b>${DOW[today]} ${ymd(S.date)}</b>.</p>
       <table class="caltb"><thead><tr><th style="text-align:left">Letra</th>${DOW.map((d, i) => `<th class="${i === today ? 'today' : ''}">${d}</th>`).join('')}<th>Modo</th><th>Rápido</th></tr></thead><tbody>${rows}</tbody></table>
       <div class="mft">
         <button class="ib" data-act="calDeduce" title="Lee la asistencia de los últimos ${DEDUCE_DAYS} turnos de ${SHIFTS[P].label} y propone los días de cada letra">🔍 Deducir de los últimos ${DEDUCE_DAYS} días</button>
         <span class="muted" id="calMsg" style="color:#94a3b8">${msg || (pc ? 'Propuesta lista: revisa y guarda. El % es la asistencia promedio de ese día.' : '')}</span>
         <span class="sp" style="flex:1"></span>
+        <button class="ib" data-act="calOfficial" title="Borrar tus ajustes locales y usar el calendario oficial">↺ Usar oficial</button>
+        <button class="ib" data-act="calExport" title="Copia el calendario para enviarlo y que se incluya como oficial en el script">📤 Copiar para oficializar</button>
         <button class="ib" data-act="calClose">Cancelar</button>
         <button class="ib pri" data-act="calSave">Guardar</button>
       </div>`;
@@ -1009,11 +1051,33 @@
       <textarea id="teTA" spellcheck="false" placeholder="login1&#10;login2&#10;login3">${esc(E.saved)}</textarea>
       <div class="mft"><span id="teMsg" style="color:#94a3b8">${list.length ? list.length + ' logins guardados para este día' : 'Sin lista para este día'}</span>
         <span class="sp" style="flex:1"></span>
+        <button class="ib" data-act="teFile" title="Cargar Excel (.xlsx) o CSV con logins, Employee ID o badge (también puedes arrastrarlo al cuadro)">📂 Cargar Excel</button>
+        <input type="file" id="teFileI" accept=".xlsx,.xlsm,.csv,.txt" style="display:none">
         <button class="ib" data-act="teClear" ${list.length ? '' : 'disabled'}>🗑 Borrar lista</button>
         <button class="ib" data-act="teClose">Cerrar</button>
         <button class="ib pri" data-act="teSave" title="Ctrl+Enter">Guardar</button></div>`;
     if (focus) setTimeout(() => { const t = $('#teTA'); if (t) t.focus(); }, 0);
   }
+  async function loadTEFile(f) {
+    if (!f) return;
+    try {
+      const n = f.name.toLowerCase(); let cells;
+      if (/\.(xlsx|xlsm)$/.test(n)) cells = await readXlsx(await f.arrayBuffer());
+      else if (/\.xls$/.test(n)) throw new Error('el formato .xls antiguo no es compatible: guárdalo como .xlsx o .csv');
+      else if (/\.csv$/.test(n)) cells = parseCSV((await f.text()).replace(/^\ufeff/, '')).flat().map(x => String(x).trim()).filter(Boolean);
+      else cells = (await f.text()).split(/[\r\n\t;,]+/).map(x => x.trim()).filter(Boolean);
+      const ta = $('#teTA'), cur = ta.value.split(/[\s,;]+/).filter(Boolean), have = new Set(cur.map(lc)), add = [], miss = [];
+      for (const c of cells) {
+        const r = matchLine(c);
+        r.hits.forEach(e => { if (e.login && !have.has(lc(e.login))) { have.add(lc(e.login)); add.push(e.login); } });
+        if (r.single) miss.push(...r.miss.filter(plausible));
+      }
+      ta.value = cur.concat(add).join('\n');
+      $('#teMsg').innerHTML = `📂 ${esc(f.name)}: <b>${add.length}</b> AA agregados${miss.length ? ` · <span style="color:#fbbf24" title="${esc(miss.join(', '))}">${miss.length} no encontrados</span>` : ''} · revisa y da <b>Guardar</b>`;
+    } catch (e) { toast('No se pudo leer el archivo: ' + e.message); }
+    finally { const fi = $('#teFileI'); if (fi) fi.value = ''; }
+  }
+
   // Cambiar de día/turno en el modal: avisa si hay cambios sin guardar
   function teSwitch(type, date) {
     const ta = $('#teTA'), E = D.teEdit;
@@ -1165,6 +1229,34 @@
   .toast{position:absolute;bottom:54px;left:50%;transform:translateX(-50%);background:#ff9900;color:#111;padding:7px 14px;border-radius:9px;font-weight:800;opacity:0;transition:opacity .2s;pointer-events:none;z-index:6}
   .toast.on{opacity:1}
   .t-cyan{color:#67e8f9}
+  .kpis{align-items:center}
+  .views{display:inline-flex;background:#111a2e;border:1px solid #2b3a55;border-radius:10px;padding:2px;gap:2px;flex-wrap:wrap}
+  .vw{background:none;border:0;color:#cbd5e1;padding:5px 11px;border-radius:8px;cursor:pointer;font-weight:700;font-size:12px;white-space:nowrap}
+  .vw b{font-variant-numeric:tabular-nums;color:#f8fafc;margin-left:2px}
+  .vw:hover{background:#1a2440}
+  .vw.on{background:#ff9900;color:#111}
+  .vw.on b{color:#111}
+  .sum{display:inline-flex;gap:14px;align-items:center;margin-left:auto;padding:0 4px;font-size:11.5px;color:#94a3b8;flex-wrap:wrap}
+  .sum .sk{cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
+  .sum .sk:hover{color:#e2e8f0}
+  .sum b{font-size:15px;color:#f8fafc;font-variant-numeric:tabular-nums}
+  .sum .bar{display:inline-block;width:54px;margin:0}
+  .alerts{display:flex;gap:5px;flex-wrap:wrap;width:100%}
+  .al{border-radius:999px;padding:2px 9px;font-size:11px;font-weight:700;cursor:pointer;border:1px solid}
+  .al b{font-variant-numeric:tabular-nums}
+  .al-red{background:rgba(239,68,68,.12);border-color:#7f1d1d;color:#fca5a5}
+  .al-amber{background:rgba(245,158,11,.12);border-color:#78350f;color:#fcd34d}
+  .al-green{background:rgba(34,197,94,.12);border-color:#14532d;color:#86efac}
+  .al.on{box-shadow:0 0 0 2px #ff9900}
+  .cpop{left:auto;right:0;width:220px;gap:4px}
+  .cpop .ib{justify-content:flex-start;width:100%}
+  .cpop small{color:#94a3b8;font-weight:500;margin-left:auto}
+  .hbox{width:min(560px,100%)}
+  .hbox .htx{line-height:1.6;font-size:13px;color:#cbd5e1;min-height:96px}
+  .hdots{display:inline-flex;gap:5px}
+  .hdots i{width:8px;height:8px;border-radius:50%;background:#2b3a55}
+  .hdots i.on{background:#ff9900}
+  #teTA.drop{border-color:#ff9900;box-shadow:0 0 0 2px rgba(255,153,0,.45)}
   .smiss{color:#fbbf24;font-weight:700}
   #qI.drop{border-color:#ff9900;box-shadow:0 0 0 2px rgba(255,153,0,.45);background:#1a2440}
   .card{position:relative}
@@ -1280,11 +1372,19 @@
           <div class="logo">R</div>
           <div><div class="ttl">Roster por turno · ${esc(WH)}</div><div class="sub2" id="subT">—</div></div>
           <div class="sp"></div>
+          <button class="ib" data-act="help" title="¿Cómo se usa? (recorrido de 5 pasos)">❓</button>
           <button class="ib" data-act="refresh" title="Actualizar checadas ahora">⟳ Actualizar</button>
           <button class="ib" data-act="selMode" id="selB" title="Seleccionar varios AA para copiar sus logins (Zone RA)">☑ Seleccionar</button>
-          <button class="ib" data-act="logins" title="Copiar logins de la lista filtrada (Shift+clic = separados por coma)">⧉ Logins</button>
-          <button class="ib" data-act="badges" title="Copiar badges de la lista filtrada (Shift+clic = separados por coma)">🪪 Badges</button>
-          <button class="ib pri" data-act="csv" title="Exportar a CSV lo que está filtrado (en vista Managers exporta el resumen)">⇩ CSV</button>
+          <div class="msel" id="cpBox">
+            <button class="ib" data-act="cpToggle" title="Copiar logins o badges de la lista que estás viendo">⧉ Copiar ▾</button>
+            <div class="mpop cpop hide" id="cpPop">
+              <button class="ib" data-act="logins">⧉ Logins <small>uno por línea</small></button>
+              <button class="ib" data-act="loginsC">⧉ Logins <small>con coma</small></button>
+              <button class="ib" data-act="badges">🪪 Badges <small>uno por línea</small></button>
+              <button class="ib" data-act="badgesC">🪪 Badges <small>con coma</small></button>
+            </div>
+          </div>
+          <button class="ib pri" data-act="csv" title="Exportar a CSV la lista que estás viendo">⇩ CSV</button>
           <button class="ib" data-act="min" title="Minimizar (Alt+R)">—</button>
         </div>
         <div class="err" id="err"></div>
@@ -1305,7 +1405,7 @@
               <div class="mlist" id="mgrList"></div>
             </div>
           </div>
-          <div class="seg" id="segV"><button data-view="grid" title="Tarjetas con foto">▦</button><button data-view="table" title="Tabla compacta">☰</button><button data-view="mgr" title="Resumen de asistencia por manager">▤ Mgr</button></div>
+          <div class="seg" id="segV"><button data-view="grid" title="Tarjetas con foto">▦</button><button data-view="table" title="Tabla compacta">☰</button></div>
           <button class="ib" data-act="more" id="moreB" title="Orden, agrupar y opciones">⚙ Más <span class="dot" id="moreDot"></span></button>
         </div>
         <div class="more hide" id="more">
@@ -1319,9 +1419,9 @@
             <option value="tenDesc">Orden: Antigüedad ↓ (más días)</option>
           </select></label>
           <label>Agrupar <select id="grpS">${Object.entries(GROUP_BY).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
-          <label title="Muestra AA de otros turnos (VET, cambios, otras letras) que checaron en esta ventana"><input type="checkbox" id="othersC"> Incluir otros turnos que checaron</label>
           <label><input type="checkbox" id="autoC"> Auto-actualizar cada ${AUTO_REFRESH_MIN} min</label>
-          <label>Tolerancia <input type="number" id="tolI" min="0" max="120"> min</label>
+          <label title="Minutos después del inicio del turno para marcar Tarde">Tolerancia <input type="number" id="tolI" min="0" max="120"> min</label>
+          <button class="ib sm" data-act="mgrCsv" title="Resumen por manager: HC programado, presentes, faltas, TE y %">⇩ CSV por manager</button>
         </div>
         <div class="chips" id="chips"></div>
         <div class="kpis" id="kpis"></div>
@@ -1337,6 +1437,7 @@
           <button class="ib sm" data-act="updCheck" title="Revisar si hay una versión nueva en GitHub">⬆ Buscar actualización</button>
           <span>v${VERSION}</span>
         </div>
+        <div class="modal hide" id="helpM"><div class="mbox hbox" id="helpBox"></div></div>
         <div class="modal hide" id="calM"><div class="mbox" id="calBox"></div></div>
         <div class="modal hide" id="teM"><div class="mbox" id="teBox"></div></div>
         <div class="ld" id="ld"><div><div class="spin"></div><div id="ldT">Cargando…</div></div></div>
@@ -1418,10 +1519,21 @@
     document.addEventListener('mousedown', ev => {
       const box = $('#mgrBox'); if (!box) return;
       if (!ev.composedPath().includes(box)) $('#mgrPop').classList.add('hide');
+      const cb = $('#cpBox'); if (cb && !ev.composedPath().includes(cb)) $('#cpPop').classList.add('hide');
     }, true);
+    $('#helpM').addEventListener('mousedown', ev => { if (ev.target.id === 'helpM') $('#helpM').classList.add('hide'); });
+    // TE: cargar Excel / CSV (botón o arrastrar al cuadro de texto)
+    root.addEventListener('change', ev => { if (ev.target && ev.target.id === 'teFileI') loadTEFile(ev.target.files && ev.target.files[0]); });
+    root.addEventListener('dragover', ev => { if (ev.target && ev.target.id === 'teTA' && ev.dataTransfer && [...ev.dataTransfer.types].includes('Files')) { ev.preventDefault(); ev.target.classList.add('drop'); } });
+    root.addEventListener('dragleave', ev => { if (ev.target && ev.target.id === 'teTA') ev.target.classList.remove('drop'); });
+    root.addEventListener('drop', ev => {
+      if (!ev.target || ev.target.id !== 'teTA') return;
+      ev.target.classList.remove('drop');
+      const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (f) { ev.preventDefault(); loadTEFile(f); }
+    });
     $('#sortS').addEventListener('change', ev => { S.sort = ev.target.value; save(); render(); });
     $('#dateI').addEventListener('change', ev => { if (!ev.target.value) return; S.date = parseISO(ev.target.value); S.manual = true; loadAtt(true); });
-    $('#othersC').addEventListener('change', ev => { S.others = ev.target.checked; if (!S.others && S.status === 'other') S.status = 'all'; save(); render(); });
     $('#autoC').addEventListener('change', ev => { S.auto = ev.target.checked; save(); });
     $('#tolI').addEventListener('change', ev => { S.tol = clamp(parseInt(ev.target.value, 10) || 0, 0, 120); save(); render(); });
 
@@ -1464,6 +1576,7 @@
     S.min = typeof force === 'boolean' ? force : !S.min;
     save(); showState();
     if (!S.min) {
+      maybeHelp();
       ensureLoaded().then(() => {
         if (D.att && Date.now() - D.att.ts > ATT_CACHE_MIN * 60000) loadAtt(true); else render();
       });
@@ -1497,8 +1610,8 @@
       const k = d.gsel !== undefined ? d.gsel : d.gcopy;
       const items = (D.lastList || []).filter(x => groupKey(x) === k);
       if (d.gcopy !== undefined) {
-        const ls = [...new Set(items.map(x => x.e.login).filter(Boolean))];
-        if (ls.length) copyText(ls.join(SEPS[S.sep].j), `${ls.length} logins de “${groupLabel(k)}” copiados`); else toast('Sin logins en este grupo');
+        const bd = S.copyKind === 'badge', ls = [...new Set(items.map(x => bd ? x.e.badge : x.e.login).filter(Boolean))];
+        if (ls.length) copyText(ls.join(SEPS[S.sep].j), `${ls.length} ${bd ? 'badges' : 'logins'} de “${groupLabel(k)}” copiados`); else toast(`Sin ${bd ? 'badges' : 'logins'} en este grupo`);
         return;
       }
       const av = items.filter(x => x.e.login && !isUsed(x.e.id));
@@ -1562,9 +1675,25 @@
         break;
       }
       case 'calSave': {
-        const cal = Object.assign({}, getCal());
-        for (const c in D.calDraft) { if (D.calDraft[c]) cal[c] = D.calDraft[c].slice().sort(); else delete cal[c]; }
-        saveCal(cal); $('#calM').classList.add('hide'); render(); toast('Calendario guardado'); break;
+        getCal();
+        const off = offCal(), local = Object.assign({}, D.calLocal);
+        const same = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
+        for (const c in D.calDraft) {
+          const v = D.calDraft[c] ? D.calDraft[c].slice().sort((a, b) => a - b) : null;
+          if (v === null) { if (off[c]) local[c] = 'auto'; else delete local[c]; }
+          else if (same(v, off[c])) delete local[c];
+          else local[c] = v;
+        }
+        saveCal(local); $('#calM').classList.add('hide'); render();
+        toast(Object.keys(local).length ? `Calendario guardado · ${Object.keys(local).length} ajuste(s) local(es)` : 'Calendario guardado (oficial)'); break;
+      }
+      case 'calOfficial': if (window.confirm('¿Borrar tus ajustes locales y usar el calendario oficial?')) { saveCal({}); openCal(); render(); toast('Usando el calendario oficial'); } break;
+      case 'calExport': {
+        const out = {}; const all = Object.assign({}, getCal());
+        for (const c in D.calDraft) all[c] = D.calDraft[c] ? D.calDraft[c].slice().sort((a, b) => a - b) : 'auto';
+        Object.keys(all).sort().forEach(c => { if (Array.isArray(all[c])) out[c] = all[c]; });
+        copyText(`${WH}: ${JSON.stringify(out).replace(/"/g, '').replace(/,(?=[A-Z])/g, ', ')}`, 'Calendario copiado: envíalo para oficializarlo');
+        break;
       }
       case 'teOpen': openTE(); break;
       case 'teClose': $('#teM').classList.add('hide'); break;
@@ -1576,7 +1705,13 @@
       }
       case 'teToday': teSwitch(S.type, S.date); break;
       case 'teTomorrow': teSwitch(D.teEdit.type, addDays(D.teEdit.date, 1)); break;
-      case 'badges': copyBadges(ev.shiftKey); break;
+      case 'badges': case 'badgesC': copyBadges(d.act === 'badgesC'); S.copyKind = 'badge'; save(); $('#cpPop').classList.add('hide'); break;
+      case 'mgrCsv': exportMgrCSV(); break;
+      case 'help': openHelp(0); break;
+      case 'helpNext': D.helpI = Math.min(HELP.length - 1, D.helpI + 1); renderHelp(); break;
+      case 'helpPrev': D.helpI = Math.max(0, D.helpI - 1); renderHelp(); break;
+      case 'helpClose': $('#helpM').classList.add('hide'); break;
+      case 'teFile': $('#teFileI').click(); break;
       case 'planCsv': exportPlanCSV(); break;
       case 'more': S.more = !S.more; save(); syncCtl(); break;
       case 'freset': ['letters', 'dept', 'mgrs', 'status', 'q', 'hideUsed', 'others'].forEach(clearFilter); save(); render(); toast('Filtros restablecidos'); break;
@@ -1612,7 +1747,8 @@
       }
       case 'search': applySearch(); break;
       case 'clearq': clearSearch(); break;
-      case 'logins': copyLogins(ev.shiftKey); break;
+      case 'cpToggle': $('#cpPop').classList.toggle('hide'); break;
+      case 'logins': case 'loginsC': copyLogins(d.act === 'loginsC'); S.copyKind = 'login'; save(); $('#cpPop').classList.add('hide'); break;
       case 'reroster': loadRoster(true).then(() => render()); break;
       case 'auto': { const s = detectShift(); S.type = s.type; S.date = s.date; S.manual = false; S.mgrs = []; loadAtt(true); break; }
     }
@@ -1680,8 +1816,7 @@
     $('#grpS').value = S.group;
     $('#more').classList.toggle('hide', !S.more);
     $('#moreB').classList.toggle('on', S.more);
-    $('#moreDot').classList.toggle('on', S.group !== 'none' || S.sort !== 'name' || S.others || S.tol !== 5 || !S.auto);
-    $('#othersC').checked = S.others;
+    $('#moreDot').classList.toggle('on', S.group !== 'none' || S.sort !== 'name' || S.tol !== 10 || !S.auto);
     $('#autoC').checked = S.auto;
     $('#tolI').value = S.tol;
   }
@@ -1718,24 +1853,33 @@
     const ros = base.filter(x => !x.other && x.sched !== false);
     const cnt = f => base.filter(f).length;
     const c = {
-      all: base.length, checked: cnt(x => x.firstIn), none: cnt(x => x.st === 'none'), in: cnt(x => x.st === 'in'),
-      out: cnt(x => x.st === 'out'), left: cnt(x => x.st === 'left'), late: cnt(x => x.isLate), noin: cnt(x => x.noIn), nw: cnt(x => x.isNew), nh: cnt(x => x.isNH), used: cnt(x => isUsed(x.e.id)), other: cnt(x => x.other),
-      prog: cnt(x => x.sched && !x.other), te: cnt(x => x.te && x.firstIn), tens: cnt(x => x.teNoShow), tenc: cnt(x => x.te && x.firstIn && !x.teConf),
+      all: base.length, prog: cnt(x => x.sched && !x.other), checked: cnt(x => x.firstIn && !x.te), none: cnt(x => x.st === 'none' && !x.te),
+      avail: cnt(x => x.st === 'in' && !isUsed(x.e.id)), teall: cnt(x => x.te), te: cnt(x => x.te && x.firstIn),
+      out: cnt(x => x.st === 'out'), late: cnt(x => x.isLate), noin: cnt(x => x.noIn), nw: cnt(x => x.isNew), nh: cnt(x => x.isNH),
+      used: cnt(x => isUsed(x.e.id)), tens: cnt(x => x.teNoShow), tenc: D.teSet.size ? cnt(x => x.te && x.firstIn && !x.teConf) : 0,
     };
-    c.checked = cnt(x => x.firstIn && !x.te); c.none = cnt(x => x.st === 'none' && !x.te);
     const pct = ros.length ? Math.round(ros.filter(x => x.firstIn).length * 100 / ros.length) : 0;
-    const K = [
-      ['all', `HC programado ${deptShort()}`, '', c.prog], ['checked', 'Con check-in', 'green', c.checked], ['none', 'Faltas', 'red', c.none],
-      ['in', 'En piso', 'green', c.in], ['out', 'Fuera / break', 'amber', c.out], ['left', 'Salieron', 'gray', c.left],
-      ['late', `Tarde (>${S.tol} min)`, 'red', c.late], ['noin', 'Falta In', 'amber', c.noin], ['new', `Nuevos (<${NEW_DAYS}d)`, 'cyan', c.nw], ...(c.nh ? [['nh', `NH (0–${NH_DAYS}d)`, 'amber', c.nh]] : []),
+    const V = [
+      ['all', '👥 Todos', c.all, 'Todos los AA con los filtros actuales'],
+      ['none', '❌ Faltas', c.none, 'Programados hoy sin check-in (no incluye letras en descanso)'],
+      ['avail', '✅ Disponibles', c.avail, 'En piso y sin ✓ de Zone RA: listos para asignar'],
+      ['teall', '⏱ TE', c.teall, 'Tiempo extra: AA de letras en descanso que checaron o con TE confirmado'],
+      ['new', '🆕 Nuevos', c.nw, `Ingresaron hace menos de ${NEW_DAYS} días (NH = 0–${NH_DAYS} días)`],
     ];
-    if (c.te || D.teSet.size) K.push(['te', 'TE presentes', 'violet', c.te]);
-    if (D.teSet.size) K.push(['tens', 'No show TE', 'red', c.tens], ['tenc', 'TE sin confirmar', 'amber', c.tenc]);
-    if (S.others) K.push(['other', 'Otros turnos', 'violet', c.other]);
-    if (S.selMode || c.used) K.push(['used', '✓ Ya usados', 'green', c.used]);
-    $('#kpis').innerHTML = K.map(([k, l, cls, v]) =>
-      `<div class="kpi ${S.status === k ? 'on' : ''}" data-kpi="${k}" title="Filtrar: ${esc(l)}"><div class="v ${cls ? 't-' + cls : ''}">${v}</div><div class="l">${esc(l)}</div></div>`).join('') +
-      `<div class="kpi" data-kpi="all" title="% del HC programado con check-in (sin contar TE)"><div class="v t-amber">${pct}%</div><div class="l">Asistencia programado</div><div class="bar"><i style="width:${pct}%"></i></div></div>`;
+    const A = [
+      ['late', `⏰ Tarde >${S.tol}m`, 'red', c.late], ['noin', 'Falta In', 'amber', c.noin], ['tens', 'No show TE', 'red', c.tens],
+      ['tenc', 'TE sin confirmar', 'amber', c.tenc], ['out', 'Fuera / break', 'amber', c.out], ['nh', `NH 0–${NH_DAYS}d`, 'amber', c.nh], ['used', '✓ Usados', 'green', c.used],
+    ].filter(a => a[3] > 0 || S.status === a[0]);
+    const pc = pct >= 90 ? 'green' : pct >= 75 ? 'amber' : 'red';
+    $('#kpis').innerHTML =
+      `<div class="views">${V.map(([k, l, v, t]) => `<button class="vw ${S.status === k ? 'on' : ''}" data-kpi="${k}" title="${esc(t)}">${l} <b>${v}</b></button>`).join('')}</div>
+      <div class="sum">
+        <span class="sk" data-kpi="all" title="HC programado (${esc(deptShort())}): letras que trabajan hoy, sin contar TE">HC programado <b>${c.prog}</b></span>
+        <span class="sk" data-kpi="checked" title="Programados con check-in">Presentes <b class="t-green">${c.checked}</b></span>
+        <span class="sk" data-kpi="none" title="Programados sin check-in">Faltas <b class="t-red">${c.none}</b></span>
+        <span class="sk" data-kpi="all" title="% del HC programado con check-in">Asistencia <b class="t-${pc}">${pct}%</b><span class="bar"><i style="width:${pct}%"></i></span></span>
+      </div>
+      ${A.length ? `<div class="alerts">${A.map(([k, l, cls, v]) => `<button class="al al-${cls} ${S.status === k ? 'on' : ''}" data-kpi="${k}" title="Filtrar: ${esc(l)}">${esc(l)} <b>${v}</b></button>`).join('')}</div>` : ''}`;
     return { c, pct, ros: ros.length };
   }
 
@@ -1807,18 +1951,24 @@
     for (const x of list) { const k = groupKey(x); if (!m.has(k)) m.set(k, []); m.get(k).push(x); }
     const keys = [...m.keys()];
     if (S.group === 'status') keys.sort((a, b) => ST_ORDER[a] - ST_ORDER[b]);
+    else if (S.group === 'mgr') {                     // managers: primero los de menor asistencia
+      const pc = k => { const it = m.get(k).filter(x => !x.te); return it.length ? it.filter(x => x.firstIn).length / it.length : 2; };
+      keys.sort((a, b) => pc(a) - pc(b) || a.localeCompare(b));
+    }
     else keys.sort((a, b) => ((a === '' ? 1 : 0) - (b === '' ? 1 : 0)) || a.localeCompare(b));
     return keys.map(k => ({ k, label: groupLabel(k), items: m.get(k) }));
   }
   function groupHdrInner(sec) {
-    const n = sec.items.length, ck = sec.items.filter(x => x.firstIn).length, pct = n ? Math.round(ck * 100 / n) : 0;
+    const prog = sec.items.filter(x => !x.te), n = prog.length, ck = prog.filter(x => x.firstIn).length, pct = n ? Math.round(ck * 100 / n) : 0;
+    const fal = prog.filter(x => x.st === 'none').length, te = sec.items.filter(x => x.te && x.firstIn).length;
     const used = sec.items.filter(x => isUsed(x.e.id)).length;
+    const meta = n ? `${n} prog · ${ck} presentes${fal ? ` · <span class="t-red">${fal} faltas</span>` : ''} · ${pct}%` : `${sec.items.length} AA`;
     return `<span class="gtog" data-gtog="${esc(sec.k)}" title="Colapsar / expandir">${isCollapsed(sec.k) ? '▸' : '▾'} <b>${esc(sec.label)}</b></span>
-      <span class="gmeta">${n} AA · ${ck} con check-in · ${pct}%${used ? ` · ✓ ${used}` : ''}</span>
+      <span class="gmeta">${meta}${te ? ` · TE ${te}` : ''}${used ? ` · ✓ ${used}` : ''}</span>
       <span class="gbar"><i style="width:${pct}%"></i></span>
       <span class="sp"></span>
       ${S.selMode ? `<button class="ib sm" data-gsel="${esc(sec.k)}" title="Seleccionar los disponibles de este grupo">☑ Grupo</button>` : ''}
-      <button class="ib sm" data-gcopy="${esc(sec.k)}" title="Copiar los logins de este grupo (sin marcar)">⧉ Logins</button>`;
+      <button class="ib sm" data-gcopy="${esc(sec.k)}" title="Copiar ${S.copyKind === 'badge' ? 'badges' : 'logins'} de este grupo (cambia el tipo en ⧉ Copiar ▾)">⧉ ${S.copyKind === 'badge' ? 'Badges' : 'Logins'}</button>`;
   }
   function listHTML(list) {
     if (S.group === 'none') { D.groupKeys = []; return S.view === 'table' ? tableHTML(list) : `<div class="grid">${list.map(cardHTML).join('')}</div>`; }
@@ -1833,7 +1983,7 @@
   }
 
   /* ---------- Barra de filtros activos ---------- */
-  const ST_LABEL = { te: 'TE presentes', tens: 'No show TE', tenc: 'TE sin confirmar', checked: 'Con check-in', none: 'Faltas', in: 'En piso', out: 'Fuera / break', left: 'Salieron', late: 'Tarde', noin: 'Falta In', new: 'Nuevos', nh: 'NH (New Hire)', other: 'Otros turnos', used: '✓ Ya usados' };
+  const ST_LABEL = { avail: 'Disponibles', teall: 'TE', te: 'TE presentes', tens: 'No show TE', tenc: 'TE sin confirmar', checked: 'Con check-in', none: 'Faltas', in: 'En piso', out: 'Fuera / break', left: 'Salieron', late: 'Tarde', noin: 'Falta In', new: 'Nuevos', nh: 'NH (New Hire)', other: 'Otros turnos', used: '✓ Ya usados' };
   const sameLetters = () => S.letters.slice().sort().join() === DEFAULT_LETTERS.slice().sort().join();
   function activeFilters() {
     const P = [];
@@ -1912,6 +2062,7 @@
 
   function render() {
     if (!root) return;
+    if (S.view === 'mgr') { S.view = 'grid'; S.group = 'mgr'; }
     normDept();
     refreshUsed();
     if (S.q && S.view === 'mgr') S.view = S.prevView || 'grid';
@@ -1957,12 +2108,6 @@
     else if (!list.length) body.innerHTML = `<div class="empty">Sin resultados con los filtros actuales.${activeFilters().length ? '<br><br><button class="ib" data-act="freset">↺ Restablecer filtros</button>' : ''}</div>`;
     else {
       let bar = '';
-      if (S.status === 'new') {
-        const tn = list.map(x => x.tenure).filter(v => v != null);
-        const lo = tn.length ? Math.max(0, Math.min(...tn)) : 0, hi = tn.length ? Math.max(...tn) : 0;
-        bar = `<div class="sbar nbar">🆕 <b>${list.length}</b> AA nuevos (&lt;${NEW_DAYS} días) <small>· de ${lo} a ${hi} días</small>
-          <span class="seg tseg"><button data-act="tenAsc" class="${S.sort === 'tenAsc' ? 'on' : ''}" title="Primero los que llevan menos días">↑ Menos días primero</button><button data-act="tenDesc" class="${S.sort === 'tenDesc' ? 'on' : ''}" title="Primero los que llevan más días">↓ Más días primero</button></span></div>`;
-      }
       body.innerHTML = bar + listHTML(list);
     }
     body.scrollTop = st;
@@ -2002,6 +2147,7 @@
     showState();
     render();
     if (!S.min) ensureLoaded();
+    maybeHelp();
     setInterval(tick, 60000);
     showUpdatedNotice();
     setTimeout(() => checkUpdate(false), 4000);                       // no compite con la carga del roster
