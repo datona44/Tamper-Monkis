@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         FCLM Tendencias
 // @namespace    datonat.fclm.tendencias
-// @version      2.3
+// @version      2.7
 // @description  Tendencias mensual / semanal / diaria de productividad (TLC1 / QYY7) con lectura en lenguaje claro, turnos Día/Noche, Excel y Plan semanal (PDF/Excel) vs real con histórico entre semanas.
 // @author       datonat
+// @updateURL    https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM%20Tendencias.js
+// @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM%20Tendencias.js
 // @match        https://fclm-portal.amazon.com/*
 // @match        https://*.proxy.amazon.com/*
 // @require      https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js
@@ -15,12 +17,21 @@
 // @grant        GM_deleteValue
 // @grant        GM_listValues
 // @grant        GM_getResourceText
+// @grant        GM_notification
+// @grant        GM_setClipboard
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
 
 /* =====================================================================
- *  FCLM Tendencias v2.3
+ *  FCLM Tendencias v2.7
+ *  - v2.7: un solo icono con pestañas, 🔴 Turno en vivo (hora por hora + alertas), 💬 Copiar para Quick,
+ *          🖥 Modo presentación
+ *  - v2.6: 🔎 Enfoque (comparar periodos A/B, cuadrantes y turnos de un proceso), análisis corto
+ *          Cómo/Por qué/Hacia dónde con detalle plegado, botón Actualizar, el miércoles cuenta en Front y Back
+ *  - v2.5: reporte por AA filtrable por turno (Front/Back · Day/Night) con Top 10 por turno
+ *  - v2.4: reporte semanal descargable "Mejor rate por AA" (Function Rollup CSV por empleado);
+ *          corrección del UPH de RC Sort (usaba unidades Case en vez de EACH)
  *  - v2.3: con "Ambos" cada proceso se compara en TLC1 y QYY7 (como la v1), meta 0 = sin meta,
  *          periodos vacíos o con error se reintentan solos
  *  - v2.2: diseño de la v1, análisis desplegable debajo de las gráficas, iconos abajo a la izquierda,
@@ -40,10 +51,16 @@
   if (window.__FCT2_LOADED__) return;
   window.__FCT2_LOADED__ = true;
 
-  const VER = '2.3';
+  const VER = '2.7';
   const TAB = Math.random().toString(36).slice(2);
   const W = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
-  const getChart = () => (typeof Chart !== 'undefined' ? Chart : W.Chart) || null;
+  // Chart.js envuelto para guardar la configuración de cada gráfica (la usa el modo presentación)
+  let CHX = null;
+  const getChart = () => {
+    const B = (typeof Chart !== 'undefined' ? Chart : W.Chart) || null; if (!B) return null;
+    if (!CHX || CHX.__base !== B) { CHX = class extends B { constructor(el, cfg) { super(el, cfg); this.__cfg = cfg; } }; CHX.__base = B; }
+    return CHX;
+  };
   const getXLSX = () => (typeof XLSX !== 'undefined' ? XLSX : W.XLSX) || null;
   const getPDF = () => (typeof pdfjsLib !== 'undefined' ? pdfjsLib : (W.pdfjsLib || globalThis.pdfjsLib)) || null;
   const PDF_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
@@ -60,7 +77,7 @@
     autoSync: true, syncHours: 4,
     daysBack: 90, weeksBack: 26, monthsBack: 13, frDays: 35,
     conc: 3, green: 100, yellow: 90, planGreen: 95, planYellow: 85,
-    nodes: ['TLC1', 'QYY7'], frPlan: {}, shiftDays: 35, shiftFrDays: 14, shiftX: true,
+    nodes: ['TLC1', 'QYY7'], frPlan: {}, shiftDays: 35, shiftFrDays: 35, shiftX: true, aaMinH: 4, aaMode: 'ALL', liveOn: true, liveMin: 20, liveAlert: 85, liveNotify: false,
   };
   let CFG = Object.assign({}, DEF, GS.get('cfg', {}));
   const saveCfg = () => GS.set('cfg', CFG);
@@ -90,7 +107,7 @@
         { k: 'ibLead', n: 'IB Lead/PA', names: ['IB Lead/PA'], g: 'IB', d: 'Horas de Leads / PA de Inbound.' },
       ],
       fr: [
-        { k: 'sort', pid: '01785143512767', plan: 220, kind: 'UPH', uIdx: 5 },
+        { k: 'sort', pid: '01785143512767', plan: 220, kind: 'UPH', uIdx: 3 },
         { k: 'pal', pid: '01785143645486', plan: 55, kind: 'JPH' },
         { k: 'rwc', pid: '01785143680335', plan: 60, kind: 'JPH' },
       ],
@@ -172,8 +189,10 @@
     const en = new Date(d); en.setHours(0, 0, 0, 0); en.setTime(en.getTime() + (w.e[0] * 60 + w.e[1]) * 60e3);
     return { st, en };
   }
-  // Front = turnos que inician de domingo a miércoles; Back = jueves a sábado
-  const quadOf = (date, sh) => sh === 'X' ? 'Fuera de turno' : (parseISO(date).getDay() <= 3 ? 'Front ' : 'Back ') + (sh === 'D' ? 'Day' : 'Night');
+  // Front = turnos que inician de domingo a miércoles · Back = de miércoles a sábado → el miércoles cuenta en AMBOS
+  const quadsOf = (date, sh) => { if (sh === 'X') return ['Fuera de turno']; const d = parseISO(date).getDay(), s = sh === 'D' ? 'Day' : 'Night', o = []; if (d <= 3) o.push('Front ' + s); if (d >= 3) o.push('Back ' + s); return o; };
+  const quadOf = (date, sh) => quadsOf(date, sh).join(' + ');
+  const inQuad = (date, sh, q) => q === 'ALL' || quadsOf(date, sh).includes(q);
   // un periodo es "final" cuando ya cerró (meses/semanas/días: 1 día después; turnos: 2 h después de terminar)
   const isFinal = (span, start) => span[0] === 'T' ? shiftWin(start, span[1]).en.getTime() + 2 * 3600e3 < Date.now() : periodEnd(span, start) <= addDays(today0(), -1);
   function amzWeek(d) {
@@ -192,12 +211,12 @@
   const SPAN_P = { M: 'meses', W: 'semanas', D: 'días', TD: 'turnos', TN: 'turnos', TX: 'turnos' };
 
   /* ----------------------------- red ----------------------------- */
-  async function fetchText(url, tries = 3) {
+  async function fetchText(url, tries = 3, ms = 120000) {
     let err;
     for (let i = 0; i < tries; i++) {
       try {
         const ctl = new AbortController();
-        const t = setTimeout(() => ctl.abort(), 120000);
+        const t = setTimeout(() => ctl.abort(), ms);
         const r = await fetch(url, { credentials: 'include', signal: ctl.signal });
         clearTimeout(t);
         if (r.status === 200) {
@@ -355,6 +374,60 @@
     // primero lo más reciente de cada vista, para que las gráficas aparezcan rápido
     return jobs.sort((a, b) => a.r - b.r);
   }
+  /* ----------------------------- carga por rango (botón Actualizar) ----------------------------- */
+  function periodsInRange(span, from, to) {
+    const out = [], t = today0(); let a = parseISO(from), b = parseISO(to); if (b > t) b = t;
+    if (span === 'M') { for (let d = new Date(a.getFullYear(), a.getMonth(), 1); d <= b; d = new Date(d.getFullYear(), d.getMonth() + 1, 1)) out.push(['M', iso(d)]); return out; }
+    const minD = addDays(t, -365); if (a < minD) a = minD;
+    if (span === 'W') { for (let d = weekStart(a); d <= b; d = addDays(d, 7)) out.push(['W', iso(d)]); return out; }
+    for (let d = a; d <= b; d = addDays(d, 1)) { const s = iso(d); if (span === 'D') out.push(['D', s]); else if (shiftWin(s, span[1]).st < new Date()) out.push([span, s]); }
+    return out;
+  }
+  // o: { force, retryEmpty, frKeys }  → jobs para sync({ jobs })
+  function rangeJobs(nodes, spans, from, to, o) {
+    o = o || {}; const jobs = [];
+    for (const wh of nodes) for (const sp of spans) for (const [span, start] of periodsInRange(sp, from, to)) {
+      const s = GS.get(skey(wh, span, start)); const fk = o.frKeys && span[0] === 'T' ? o.frKeys.filter(k => NODES[wh] && NODES[wh].fr.some(f => f.k === k)) : null;
+      if (s && !o.force) {
+        if (s.empty) { if (s.old || (!o.retryEmpty && Date.now() - s.ts < 6 * 3600e3)) continue; }
+        else if (s.final) { if (!(fk && fk.some(k => !(s.fr && s.fr[k]) && !(s.frTried || []).includes(k)))) continue; }
+        else if (Date.now() - s.ts < 30 * 60e3) continue;
+      }
+      const j = { wh, span, start, r: 0 }; if (fk) j.frKeys = fk; jobs.push(j);
+    }
+    return jobs;
+  }
+  // Function Rollup por turno en CSV (3–30 KB, en vez de ~450 KB del HTML)
+  const frCsvIntradayUrl = (wh, pid, st, en) => BASE() + '/reports/functionRollup?reportFormat=CSV&warehouseId=' + wh + '&processId=' + pid + '&spanType=Intraday&startDate=' + tstamp(st) + '&endDate=' + tstamp(en);
+  function frFromCSV(text) {
+    if (!text || !text.trim()) return null;
+    const a = aaAgg(text, true); const h = sum(a.map(e => e.h)), j = sum(a.map(e => e.jobs)), u = sum(a.map(e => e.units));
+    return h > 0 ? [h, j, j / h, u, u / h, 0, 0] : null;   // mismo orden que la fila Total del HTML: [hrs, jobs, JPH, units, UPH, …]
+  }
+
+  // Si FCLM tarda demasiado con la ventana completa de un turno (se vio con algunos domingos), se pide en dos mitades y se suman
+  function mergePPR(a, b) {
+    const out = { det: {}, rc: {}, fc: {}, n: (a ? a.n : 0) + (b ? b.n : 0) };
+    for (const bk of ['det', 'rc', 'fc']) {
+      const keys = new Set([...Object.keys(a ? a[bk] : {}), ...Object.keys(b ? b[bk] : {})]);
+      for (const k of keys) {
+        const x = a && a[bk][k], y = b && b[bk][k], z = {};
+        for (const f of ['v', 'h', 'hp', 'dh']) z[f] = (x && x[f] || 0) + (y && y[f] || 0);
+        z.r = z.h ? z.v / z.h : null; z.pl = z.hp ? z.v / z.hp : ((x && x.pl) || (y && y.pl) || null);
+        z.pct = z.hp && z.h ? z.hp / z.h * 100 : null; z.yr = null; z.yp = null;
+        out[bk][k] = z;
+      }
+    }
+    return out;
+  }
+  async function pprShiftSplit(wh, st, e2) {
+    const mid = new Date((st.getTime() + e2.getTime()) / 2); mid.setMinutes(Math.round(mid.getMinutes() / 15) * 15, 0, 0);
+    if (mid <= st || mid >= e2) throw new Error('FCLM no respondió a tiempo');
+    const [a, b] = await Promise.all([fetchText(pprIntradayUrl(wh, st, mid), 2, 35000), fetchText(pprIntradayUrl(wh, mid, e2), 2, 35000)]);
+    const pa = parsePPR(a), pb = parsePPR(b);
+    if (!pa && !pb) throw new Error('FCLM no devolvió CSV del turno');
+    return mergePPR(pa, pb);
+  }
   // Snapshot de un turno (PPR Intraday en CSV + Function Rollup Intraday opcional)
   // frKeys: true = todos los FR del nodo · false = ninguno · ['toPick', ...] = solo esos
   async function runShiftJob(wh, date, sh, frKeys) {
@@ -363,8 +436,9 @@
     const now = new Date();
     const e2 = new Date(Math.min(en.getTime(), now.getTime())); e2.setMinutes(Math.floor(e2.getMinutes() / 15) * 15, 0, 0);
     if (e2 <= st) return null;
-    const txt = await fetchText(pprIntradayUrl(wh, st, e2));
-    const ppr = parsePPR(txt);
+    let txt = '', ppr = null;
+    try { txt = await fetchText(pprIntradayUrl(wh, st, e2), 1, 35000); ppr = parsePPR(txt); }
+    catch (e1) { ppr = await pprShiftSplit(wh, st, e2); }
     if (!ppr) {
       if (/366 days|limited to past/i.test(txt)) { GS.set(key, { wh, span, start: date, final: true, old: true, ts: Date.now(), p: {}, fr: {}, n: 0, empty: true }); return null; }
       throw new Error('El PPR por turno no devolvió CSV (' + wh + ' ' + date + ' ' + sh + ')');
@@ -375,7 +449,7 @@
     const list = frKeys === true ? NODES[wh].fr.map(f => f.k) : (frKeys || []);
     if (ppr.n > 0) for (const k of list) {
       const f = NODES[wh].fr.find(x => x.k === k); if (!f) continue;
-      try { const n = parseFRTotal(await fetchText(frIntradayUrl(wh, f.pid, st, e2), 2)); if (n) fr[k] = n; else delete fr[k]; tried.add(k); } catch (e) { /* FR opcional */ }
+      try { const n = frFromCSV(await fetchText(frCsvIntradayUrl(wh, f.pid, st, e2), 2, 35000)); if (n) fr[k] = n; else delete fr[k]; tried.add(k); } catch (e) { /* FR opcional */ }
     }
     const s = buildSnap(wh, span, date, ppr, fr); s.upto = e2.getTime(); s.frTried = [...tried];
     GS.set(key, s); return s;
@@ -383,7 +457,7 @@
   async function runJob(j) {
     if (j.span[0] === 'T') {
       const age = (today0() - parseISO(j.start)) / 864e5;
-      await runShiftJob(j.wh, j.start, j.span[1], j.span[1] !== 'X' && age <= CFG.shiftFrDays);
+      await runShiftJob(j.wh, j.start, j.span[1], j.frKeys !== undefined ? j.frKeys : (j.span[1] !== 'X' && age <= CFG.shiftFrDays));
       return;
     }
     const txt = await fetchText(pprUrl(j.wh, j.span, j.start));
@@ -411,7 +485,7 @@
     if (SYNC.running) return;
     const lock = GS.get('lock');
     if (lock && lock.id !== TAB && Date.now() - lock.ts < 90e3) { toast('Otra pestaña de FCLM ya está sincronizando. Espera a que termine.'); return; }
-    const jobs = planJobs(!!opts.force, !!opts.retryEmpty);
+    const jobs = opts.jobs || planJobs(!!opts.force, !!opts.retryEmpty);
     Object.assign(SYNC, { running: true, done: 0, total: jobs.length, err: 0, errors: [], cancel: false });
     emitSync(false);
     if (!jobs.length) { SYNC.running = false; GS.set('lastSync', Date.now()); emitSync(true); return; }
@@ -425,7 +499,7 @@
         SYNC.done++; invalidate(); emitSync(false);
       }
     };
-    try { await Promise.all(Array.from({ length: Math.max(1, Math.min(6, CFG.conc | 0)) }, worker)); }
+    try { await Promise.all(Array.from({ length: Math.max(1, Math.min(6, opts.jobs ? Math.max(5, CFG.conc | 0) : (CFG.conc | 0))) }, worker)); }
     finally {
       clearInterval(hb); GS.del('lock'); GS.set('lastSync', Date.now());
       SYNC.running = false; invalidate(); emitSync(true);
@@ -615,7 +689,7 @@
   /* ----------------------------- interpretación por turno ----------------------------- */
   function quadStats(wh, k, m, from, to) {
     const Q = ['Front Day', 'Front Night', 'Back Day', 'Back Night'];
-    const pts = ['D', 'N'].flatMap(sh => series(wh, 'T' + sh, k, m, from, to).filter(x => x.val != null).map(x => ({ q: quadOf(x.start, sh), v: x.val })));
+    const pts = ['D', 'N'].flatMap(sh => series(wh, 'T' + sh, k, m, from, to).filter(x => x.val != null).flatMap(x => quadsOf(x.start, sh).map(q => ({ q, v: x.val }))));
     return Q.map(q => { const a = pts.filter(p => p.q === q).map(p => p.v); return { q, avg: avg(a), n: a.length, tot: sum(a) }; });
   }
   function insightsShift(wh, k, m, from, to) {
@@ -647,7 +721,7 @@
     const Q = quadStats(wh, k, m, from, to).filter(q => q.n);
     if (Q.length >= 3 && !M.sum) {
       const lo = Q.reduce((a, b) => (M.hi === false ? b.avg > a.avg : b.avg < a.avg) ? b : a), hi = Q.reduce((a, b) => (M.hi === false ? b.avg < a.avg : b.avg > a.avg) ? b : a);
-      out.push({ lvl: 'info', t: `   Por cuadrante: el más fuerte es ${hi.q} (${M.f(hi.avg)}${sfx}) y el más débil ${lo.q} (${M.f(lo.avg)}${sfx}). Front = turnos que inician de domingo a miércoles; Back = jueves a sábado.` });
+      out.push({ lvl: 'info', t: `   Por cuadrante: el más fuerte es ${hi.q} (${M.f(hi.avg)}${sfx}) y el más débil ${lo.q} (${M.f(lo.avg)}${sfx}). Front = turnos que inician de domingo a miércoles; Back = de miércoles a sábado (el miércoles cuenta en ambos).` });
     }
     const recent = D.map(x => Object.assign({ sh: 'D' }, x)).concat(N.map(x => Object.assign({ sh: 'N' }, x)))
       .sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : (a.sh < b.sh ? -1 : 1)).slice(-6);
@@ -665,6 +739,86 @@
     return out;
   }
 
+  /* ----------------------------- agregados y resumen corto: Cómo · Por qué · Hacia dónde ----------------------------- */
+  function aggSnaps(snaps, k) {
+    const A = { n: 0, v: 0, h: 0, hp: 0, hpH: 0, dh: 0, fh: 0, fj: 0, fu: 0, nf: 0 };
+    for (const s of snaps) {
+      const o = s && s.p && s.p[k];
+      if (o && (o.v || o.h)) { A.n++; A.v += o.v || 0; A.h += o.h || 0; if (o.hp) { A.hp += o.hp; A.hpH += o.h || 0; A.dh += o.dh || 0; } }
+      const n = s && s.fr && s.fr[k];
+      if (n) { A.fh += n[0] || 0; A.fj += n[1] || 0; A.fu += n[3] || 0; A.nf++; }
+    }
+    A.r = A.h ? A.v / A.h : null;
+    A.pct = A.hp && A.hpH ? A.hp / A.hpH * 100 : null;   // % to plan ponderado: horas al plan ÷ horas reales
+    A.dhv = A.hp ? A.dh : null;
+    return A;
+  }
+  function aggVal(A, m, wh, k) {
+    if (!A || (!A.n && !A.nf)) return null;
+    const f = frOf(wh, k);
+    const jph = () => A.fh ? (f && f.kind === 'UPH' ? A.fu / A.fh : A.fj / A.fh) : null;
+    switch (m) {
+      case 'pct': return A.pct; case 'dh': return A.dhv; case 'r': return A.r; case 'v': return A.v; case 'h': return A.h;
+      case 'jph': return jph();
+      case 'jphPct': { const j = jph(); return j != null && f && f.plan ? j / f.plan * 100 : null; }
+      case 'den': return A.fj ? A.fu / A.fj : null;
+      case 'cases': return A.nf ? A.fj : null;
+      case 'units': return A.nf ? A.fu : null;
+      default: return null;
+    }
+  }
+  const pcg = (a, b) => (a != null && b) ? (a / b - 1) * 100 : null;
+  const sgp = (v, d = 0) => v == null ? '—' : (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(d) + '%';
+  // o: { name, cur, prev, prevLbl, per, perP, vals, horizon, dhPer, extraWhy, partial }
+  function explain3(o) {
+    const cur = o.cur, prev = o.prev, hasPlan = cur.pct != null;
+    const lv = hasPlan ? (cur.pct >= CFG.green ? 'good' : cur.pct >= CFG.yellow ? 'warn' : 'bad') : 'info';
+    let how = hasPlan ? `${o.name}: ${f1(cur.pct)}% de la meta (${cur.pct >= 100 ? 'arriba' : 'abajo'} ${f1(Math.abs(cur.pct - 100))} pts)` : `${o.name}: rate de ${f1(cur.r)} por hora (FCLM no tenía meta)`;
+    if (hasPlan && cur.dhv != null) how += `, ${cur.dhv >= 0 ? 'ganó' : 'perdió'} ${fInt(Math.abs(cur.dhv))} h`;
+    if (prev && (hasPlan ? prev.pct != null : prev.r != null)) { const d = hasPlan ? cur.pct - prev.pct : pcg(cur.r, prev.r); how += ` · vs ${o.prevLbl}: ${hasPlan ? fSign(d) + ' pts' : sgp(d, 1)}`; }
+    how += '.';
+    let why = '';
+    const dr = prev ? pcg(cur.r, prev.r) : null;
+    if (prev && dr != null) {
+      const dv = pcg(cur.v, prev.v), dhh = pcg(cur.h, prev.h);
+      if (o.partial) why = `El periodo sigue en curso: volumen y horas aún son parciales. El rate va ${sgp(dr, 1)} contra ${o.prevLbl}.`;
+      else if (Math.abs(dr) < 2) why = `El rate casi no cambió (${sgp(dr, 1)}): volumen (${sgp(dv)}) y horas (${sgp(dhh)}) se movieron juntos.`;
+      else if (dr < 0) why = dv < 0 ? `El volumen cambió ${sgp(dv)} pero las horas ${sgp(dhh)}: la plantilla no se ajustó al volumen y el rate cae ${sgp(dr, 1)}.`
+        : `Las horas crecieron ${sgp(dhh)} contra ${sgp(dv)} del volumen: se usó más gente para el mismo trabajo (rate ${sgp(dr, 1)}).`;
+      else why = `El rate mejora ${sgp(dr, 1)}: volumen ${sgp(dv)} con horas ${sgp(dhh)}${dhh < dv ? ' — se produjo más con menos gente' : ''}.`;
+      if (o.perShift) why += ' Comparado por turno promedio.';
+    } else if (!o.extraWhy) why = 'No hay un periodo previo con datos para explicar el cambio.';
+    if (o.extraWhy) why = (why ? why + ' ' : '') + o.extraWhy;
+    const g = (o.vals || []).filter(x => x != null && isFinite(x)), hz = o.horizon || 4;
+    let where, wl = 'info';
+    if (g.length >= 4) {
+      const lr = linreg(g), a = avg(g), up = lr.m > 0, rel = a ? Math.abs(lr.m) / Math.abs(a) * 100 : 0;
+      const rc = pearson(g.map((_, i) => i), g);
+      if (rc != null && Math.abs(rc) < 0.45) { where = `Sin tendencia clara: oscila entre ${f1(Math.min(...g))} y ${f1(Math.max(...g))} (promedio ${f1(a)}${hasPlan ? '%' : ''}), así que no conviene proyectar.`; if (hasPlan && a < CFG.yellow) { wl = 'warn'; where += ' El promedio está bajo la meta.'; } }
+      else if (rel < 0.4) { where = `Tendencia estable alrededor de ${f1(a)}${hasPlan ? '%' : ''}.`; if (hasPlan && cur.pct < CFG.yellow) { wl = 'warn'; where += ' No se corrige sola: requiere acción.'; } }
+      else { where = `Tendencia ${up ? 'a la alza' : 'a la baja'} (${fSign(lr.m, f2)}${hasPlan ? ' pts' : ''} por ${o.per}); si sigue así, en ${hz} ${o.perP} estaría en ~${f1(lr.at(g.length - 1 + hz))}${hasPlan ? '%' : ''}.`; wl = up ? 'good' : 'bad'; }
+    } else where = `Faltan datos para proyectar: se necesitan al menos 4 ${o.perP} y hay ${g.length}.`;
+    if (o.dhPer != null && o.dhPer < -0.5) { where += ` Al ritmo actual se pierden ~${fInt(-o.dhPer * hz)} h en ${hz} ${o.perP}.`; wl = 'bad'; }
+    return [{ k: 'Cómo vamos', lvl: lv, t: how }, { k: 'Por qué', lvl: 'info', t: why }, { k: 'Hacia dónde', lvl: wl, t: where }];
+  }
+  function sum3Html(title, col, L) {
+    return `<div class="fct-s3" style="border-left-color:${col}"><div class="fct-insh" style="color:${col}">${esc(title)}</div>${L.map(r => `<div class="fct-s3r"><b>${esc(r.k)}</b><span><i style="background:${LV[r.lvl]}"></i>${esc(r.t)}</span></div>`).join('')}</div>`;
+  }
+  // Resumen corto de un proceso en una vista (mensual/semanal/diaria/por turno)
+  function summary3Series(wh, span, k, from, to) {
+    const pr = procOf(wh, k); if (!pr) return null;
+    const L = Object.values(allSnaps()).filter(s => s.wh === wh && s.span === span && s.start >= from && s.start <= to && !s.empty)
+      .sort((a, b) => a.start < b.start ? -1 : 1).map(s => ({ s, a: aggSnaps([s], k) })).filter(x => x.a.n);
+    if (!L.length) return null;
+    const cur = L[L.length - 1], prev = L.length > 1 ? L[L.length - 2] : null, partial = !cur.s.final;
+    const T = L.filter(x => x.s.final), hasPlan = cur.a.pct != null;
+    const hz = span === 'M' ? 3 : span === 'W' ? 4 : span === 'D' ? 7 : 6;
+    const dhs = T.slice(-4).map(x => x.a.dhv).filter(x => x != null);
+    return explain3({ name: wh + ' · ' + pr.n, cur: cur.a, prev: prev && prev.a, prevLbl: prev ? pLabel(span, prev.s.start, true) : '', partial,
+      per: SPAN_N[span], perP: SPAN_P[span], vals: T.map(x => hasPlan ? x.a.pct : x.a.r), horizon: hz, dhPer: dhs.length ? avg(dhs) : null,
+      extraWhy: '' }).map((r, i) => i === 0 && partial ? Object.assign(r, { t: r.t.replace(/\.$/, '') + ' (periodo en curso).' }) : r);
+  }
+
   const GLOSARIO = [
     ['% to Plan', 'Rate real ÷ rate meta. 100% = en meta. Es la métrica principal de productividad de FCLM.'],
     ['DA (Bldg to Bldg)', 'Trabajo de transferencia entre edificios (Outbound del sitio). El renglón "DA" del RC Summary es la productividad oficial del sitio.'],
@@ -680,7 +834,7 @@
     ['Final vs en curso (*)', 'Un periodo es final cuando ya cerró; los marcados con * siguen sumando horas y volumen.'],
     ['TPH / CPLH (Plan semanal)', 'Rate planeado en el plan semanal: unidades por hora (TPH) o cajas por hora-labor (CPLH).'],
     ['Turno Día / Noche', 'Día = 07:00 a 19:00. Noche = 19:00 a 05:30 del día siguiente; cuenta en la fecha en que inicia.'],
-    ['Front / Back', 'Front = turnos que inician de domingo a miércoles. Back = turnos que inician de jueves a sábado. Con Día/Noche forman 4 cuadrantes.'],
+    ['Front / Back', 'Front = turnos que inician de domingo a miércoles. Back = de miércoles a sábado. El miércoles cuenta en ambos. Con Día/Noche forman 4 cuadrantes (Front Night termina el jueves 05:30; Back Night, el domingo 05:30).'],
     ['Fuera de turno', 'Ventana de 05:30 a 07:00 entre el turno Noche y el Día. Se reporta aparte, no se mezcla con ningún turno.'],
     ['Assumed Capacity', 'Lo que el plan semanal espera procesar en el turno con la gente asignada.'],
   ];
@@ -699,11 +853,26 @@
   const LV = { good: '#30d158', warn: '#ff9f0a', bad: '#ff453a', info: '#64d2ff' };
   const PALETTE = ['#0a84ff', '#ff9f0a', '#30d158', '#bf5af2', '#ff375f', '#64d2ff', '#ffd60a', '#ac8e68', '#5e5ce6', '#ff6961', '#66d4cf', '#d1d1d6'];
   const semColor = v => v == null ? '#636366' : v >= CFG.green ? '#30d158' : v >= CFG.yellow ? '#ff9f0a' : '#ff453a';
+  const VIEWS = [['fct-trends', '📈 Tendencias'], ['fct-focus', '🔎 Enfoque'], ['fct-plan', '📋 Plan semanal'], ['fct-live', '🔴 En vivo'], ['fct-aa', '👤 Rate por AA']];
+  function switchView(id) {
+    VIEWS.forEach(v => { const e = document.getElementById(v[0]); if (e && v[0] !== id) e.style.display = 'none'; });
+    if (id !== 'fct-aa') GS.set('lastView', id);
+    ({ 'fct-trends': openTrends, 'fct-focus': openFocus, 'fct-plan': openPlan, 'fct-live': openLive, 'fct-aa': openAAReport })[id]();
+    if (typeof updFab === 'function') updFab();
+  }
   function modal(id, title) {
     let m = document.getElementById(id);
-    if (m) { m.style.display = 'flex'; return { m, body: m.querySelector('.fct-body'), fresh: false }; }
+    if (m) { m.style.display = 'flex'; document.body.appendChild(m); return { m, body: m.querySelector('.fct-body'), fresh: false }; }
     m = h('div', { id, class: 'fct-ov' });
-    m.innerHTML = `<div class="fct-win"><div class="fct-hd"><b>${title}</b><span class="fct-acts"></span><button class="fct-x" title="Cerrar (Esc)">✕</button></div><div class="fct-body"></div></div>`;
+    const isView = VIEWS.some(v => v[0] === id);
+    const nav = isView ? `<span class="fct-nav">${VIEWS.map(v => `<button data-view="${v[0]}" class="${v[0] === id ? 'on' : ''}">${v[1]}</button>`).join('')}</span>` : '';
+    const tools = isView && id !== 'fct-aa' ? `<span class="fct-tools"><button class="fct-btn" data-t="copy" title="Copia un resumen en texto para pegarlo en Quick, Slack o un correo">💬 Copiar para Quick</button><button class="fct-btn" data-t="pres" title="Modo presentación: pantalla completa, una gráfica por pantalla">🖥 Presentar</button></span>` : '';
+    m.innerHTML = `<div class="fct-win"><div class="fct-hd"><b>${isView ? 'FCLM <small>v' + VER + '</small>' : title}</b>${nav}<span class="fct-acts"></span>${tools}<button class="fct-x" title="Cerrar (Esc)">✕</button></div><div class="fct-body"></div></div>`;
+    if (isView) {
+      m.querySelectorAll('.fct-nav [data-view]').forEach(b => b.onclick = () => switchView(b.dataset.view));
+      const tc = m.querySelector('[data-t=copy]'); if (tc) tc.onclick = () => copyBrief(id);
+      const tp = m.querySelector('[data-t=pres]'); if (tp) tp.onclick = () => openPresent(id);
+    }
     m.querySelector('.fct-x').onclick = () => { m.style.display = 'none'; };
     m.addEventListener('mousedown', e => { if (e.target === m) m.style.display = 'none'; });
     if (!modal.esc) { modal.esc = true; document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; const open = [...document.querySelectorAll('.fct-ov')].filter(x => x.style.display !== 'none'); if (open.length) open[open.length - 1].style.display = 'none'; }); }
@@ -741,6 +910,15 @@
     ST.sel = [...new Set(ST.sel.map(s => String(s).includes('|') ? String(s).split('|')[1] : String(s)))];
     ST.sel.forEach((k, ki) => nodes.forEach((wh, wi) => { const pr = procOf(wh, k); if (pr) out.push({ wh, k, pr, id: wh + '|' + k, ki, wi }); }));
     return out;
+  }
+  function refreshView(sel, mode, o) {
+    o = o || {};
+    const spans = mode === 'ALL' ? [ST.span] : mode === 'DN' ? ['TD', 'TN'] : ['T' + mode], nodes = [...new Set(sel.map(s => s.wh))];
+    let jobs = rangeJobs(nodes, spans, ST.from, ST.to, o);
+    if (!jobs.length && !o.retryEmpty) jobs = rangeJobs(nodes, spans, ST.from, ST.to, { force: true });
+    if (!jobs.length) { toast('No hay periodos para descargar con esos filtros.'); return; }
+    if (jobs.length > 400 && !confirm(`Se van a descargar ${jobs.length} reportes. ¿Continuar?`)) return;
+    sync({ jobs });
   }
   function syncStatus() {
     const ls = GS.get('lastSync', 0);
@@ -822,7 +1000,7 @@
     return out;
   }
 
-  const insLabel = (open, nBad) => `🧠 ${open ? 'Ocultar' : 'Ver'} análisis de los datos${nBad ? ` <span class="fct-badge">${nBad} alerta${nBad > 1 ? 's' : ''}</span>` : ''} <span class="fct-car">${open ? '▴' : '▾'}</span>`;
+  const insLabel = (open, nBad) => `🧠 ${open ? 'Ocultar' : 'Ver'} detalle del análisis${nBad ? ` <span class="fct-badge">${nBad} alerta${nBad > 1 ? 's' : ''}</span>` : ''} <span class="fct-car">${open ? '▴' : '▾'}</span>`;
   const insButton = (id, open, nBad) => `<div class="fct-insw"><button class="fct-insbtn${open ? ' on' : ''}" data-ins="${id}" data-bad="${nBad}">${insLabel(open, nBad)}</button></div>`;
   function wireIns(root, id, getOpen, setOpen, onOpen) {
     const b = root.querySelector(`[data-ins="${id}"]`), box = root.querySelector('#' + id);
@@ -851,12 +1029,14 @@
     // encabezado (como la v1): estado + Sincronizar · Excel · Ajustes
     const acts = m.querySelector('.fct-acts');
     acts.innerHTML = `<span class="fct-sync" id="fct-st">${esc(syncStatus())}</span>
-      <button class="fct-btn pri" data-a="sync">${SYNC.running ? '⏹ Detener' : '⟳ Sincronizar'}</button>
+      <button class="fct-btn pri" data-a="sync" title="Descarga lo que falte del rango y filtros que ves; si ya está todo, lo vuelve a cargar">${SYNC.running ? '⏹ Detener' : '⟳ Actualizar'}</button>
       <button class="fct-btn" data-a="xls">⬇ Excel</button>
+
       <button class="fct-btn" data-a="cfg" title="Opcional: el script funciona sin tocar nada aquí">⚙ Ajustes</button>`;
-    acts.querySelector('[data-a=sync]').onclick = () => { if (SYNC.running) { SYNC.cancel = true; toast('Deteniendo después de las consultas en curso…'); } else sync(); };
+    acts.querySelector('[data-a=sync]').onclick = () => { if (SYNC.running) { SYNC.cancel = true; toast('Deteniendo después de las consultas en curso…'); } else refreshView(sel, mode); };
     acts.querySelector('[data-a=xls]').onclick = () => exportExcel().catch(e => toast('Error al exportar: ' + e.message, 7000));
     acts.querySelector('[data-a=cfg]').onclick = openSettings;
+
 
     const chips = Object.keys(GROUPS).map(g => {
       const seen = new Map();
@@ -993,13 +1173,14 @@
         ${losers.length ? `<div class="fct-in fct-mut">👉 Si ${esc(losers[0].n)} trabajara en meta, se habrían ahorrado ~${fInt(-losers[0].tot)} horas en el rango.</div>` : ''}</div>` : '';
     const nBad = insBlocks.reduce((n, b) => n + b.items.filter(t => t.lvl === 'bad').length, 0);
     const dowOk = ST.span === 'D' && mode !== 'DN' && SER[0].d.filter(p => p.val != null).length >= 7;
-    const shiftHelp = mode === 'ALL' ? '' : `<br><span class="fct-mut">Turno Día 07:00–19:00 · Noche 19:00–05:30 (cuenta en la fecha en que inicia) · fuera de turno 05:30–07:00. Front = turnos que inician de domingo a miércoles; Back = jueves a sábado.</span>`;
+    const shiftHelp = mode === 'ALL' ? '' : `<br><span class="fct-mut">Turno Día 07:00–19:00 · Noche 19:00–05:30 (cuenta en la fecha en que inicia) · fuera de turno 05:30–07:00. Front = turnos que inician de domingo a miércoles; Back = de miércoles a sábado (el miércoles cuenta en ambos).</span>`;
     const insBox = `<div id="fct-insbox" class="fct-ins" style="${ST.insOpen ? '' : 'display:none'}">
         <div class="fct-insmeta"><b>${esc(M.n)}:</b> ${esc(M.d)}${shiftHelp}</div>
         ${insBlocks.map(b => `<div class="fct-insg"><div class="fct-insh" style="color:${b.col}">${esc(b.t)}</div>${insItems(b.items)}</div>`).join('')}${rkTxt}
         ${dowOk ? `<div class="fct-card" style="margin-top:8px"><div class="fct-sec">${esc(nm(SER[0]))}: promedio por día de la semana</div><div class="fct-cv" style="min-height:220px"><canvas id="fct-c3"></canvas></div></div>` : ''}
         <div class="fct-note" style="margin-top:8px">¿Algún término no queda claro? <a href="#" id="fct-glo">Ver glosario</a></div></div>`;
 
+    const s3 = SER.slice(0, 8).map(x => { const L = summary3Series(x.s.wh, x.span, x.s.k, ST.from, ST.to); return L ? sum3Html(nm(x), x.col, L) : ''; }).join('');
     const c2title = mode === 'DN' ? 'Promedio por cuadrante (Front Day · Front Night · Back Day · Back Night)'
       : `${pm === 'jphPct' ? 'JPH/UPH % vs meta' : '% to Plan'} · semáforo (≥${CFG.green}% verde · ≥${CFG.yellow}% amarillo)`;
     main.innerHTML = `${missTxt}<div class="fct-kpis">${kpis}</div>
@@ -1007,12 +1188,13 @@
         <div class="fct-card"><div class="fct-sec">${esc(M.n)} · ${mode === 'ALL' ? { M: 'Mensual', W: 'Semanal', D: 'Diaria' }[ST.span] : 'por turno'}</div><div class="fct-cv"><canvas id="fct-c1"></canvas></div></div>
         <div class="fct-card"><div class="fct-sec">${c2title}</div><div class="fct-cv"><canvas id="fct-c2"></canvas></div></div>
       </div>
+      ${s3 ? `<div class="fct-s3g">${s3}</div>${SER.length > 8 ? '<div class="fct-note">Resumen corto de los primeros 8; el detalle de todos está abajo.</div>' : ''}` : ''}
       ${tbl}
       ${starts.some(st => !fin(st)) ? '<div class="fct-note">* Periodo en curso (dato parcial, se actualiza en cada sincronización).</div>' : ''}
       ${insButton('fct-insbox', !!ST.insOpen, nBad)}
       ${insBox}`;
     const gl = main.querySelector('#fct-glo'); if (gl) gl.onclick = e => { e.preventDefault(); openGlossary(); };
-    const rt = main.querySelector('#fct-retry'); if (rt) rt.onclick = e => { e.preventDefault(); sync({ retryEmpty: true }); };
+    const rt = main.querySelector('#fct-retry'); if (rt) rt.onclick = e => { e.preventDefault(); refreshView(sel, mode, { retryEmpty: true }); };
 
     const C = getChart();
     if (!C) { main.querySelectorAll('.fct-cv').forEach(e => { e.innerHTML = '<div class="fct-empty">No se pudo cargar Chart.js (revisa que Tampermonkey permita el @require). El Excel sigue funcionando.</div>'; }); return done(); }
@@ -1470,6 +1652,26 @@
     renderPlan();
     if (ok.length) fetchPlanActuals(ok);
   }
+  function planSummary3(plan, calc) {
+    const R = calc.filter(r => r.found && r.accPct != null); if (!R.length) return null;
+    const green = R.filter(r => r.accPct >= CFG.planGreen).length;
+    const lo = R.reduce((a, b) => b.accPct < a.accPct ? b : a), hi = R.reduce((a, b) => b.accPct > a.accPct ? b : a);
+    const how = { k: 'Cómo vamos', lvl: green === R.length ? 'good' : green ? 'warn' : 'bad', t: `WK${plan.wk}: ${green} de ${R.length} flujos en verde (≥${CFG.planGreen}%). Más atrasado: ${lo.f.n} (${f1(lo.accPct)}%); mejor: ${hi.f.n} (${f1(hi.accPct)}%).` };
+    const past = lo.withV.filter(x => x.state === 'past' && x.pct != null), parts = [];
+    const d = avg(past.filter(x => x.c.sh === 'D').map(x => x.pct)), n = avg(past.filter(x => x.c.sh === 'N').map(x => x.pct));
+    if (d != null && n != null && Math.abs(d - n) >= 5) parts.push(`el turno ${d > n ? 'Día' : 'Noche'} cumple mejor (${f1(Math.max(d, n))}% vs ${f1(Math.min(d, n))}%)`);
+    if (past.length >= 2) { const w = past.reduce((a, b) => b.pct < a.pct ? b : a); parts.push(`el turno más bajo fue ${colLbl(w.c)} (${f1(w.pct)}%)`); }
+    if (lo.accH && lo.accPH) { const rr = lo.accV / lo.accH, pr = sum(lo.withV.map(x => x.pExp)) / lo.accPH; parts.push(`el ritmo real es ${fInt(rr)} ${lo.f.u}/h contra ${fInt(pr)} del plan`); }
+    const why = { k: 'Por qué', lvl: 'info', t: `${lo.f.n}: ${parts.length ? parts.join('; ') : 'aún hay pocos turnos cerrados para explicarlo'}.` };
+    const fut = lo.cells.filter(x => x.state !== 'past' && x.p != null);
+    let where = { k: 'Hacia dónde', lvl: 'info', t: 'La semana ya terminó o no hay turnos pendientes.' };
+    if (fut.length && lo.weekP) {
+      const planRest = sum(fut.map(x => x.p - (x.state === 'cur' ? (x.pExp || 0) : 0))), deficit = sum(lo.withV.map(x => x.pExp)) - lo.accV, need = planRest + deficit;
+      where = { k: 'Hacia dónde', lvl: need > planRest * 1.05 ? 'bad' : 'good', t: `${lo.f.n}: para cerrar la semana en plan faltan ~${fInt(need)} ${lo.f.u} en ${fut.length} turno(s): ≈${fInt(need / fut.length)} por turno contra ${fInt(planRest / fut.length)} planeadas${need > planRest * 1.05 ? ' — hay que recuperar el atraso' : ' — va adelantado'}.` };
+    }
+    return [how, why, where];
+  }
+
   function renderPlan() {
     const m = document.getElementById('fct-plan'); if (!m || m.style.display === 'none') return;
     PCH.forEach(c => { try { c.destroy(); } catch (e) { /* */ } }); PCH = [];
@@ -1533,9 +1735,11 @@
     const hcT = hcN.length ? `<div class="fct-sec" style="margin-top:4px">Staffing planeado (hoja Summary del plan)</div><div class="fct-tw"><table class="fct-tbl"><thead><tr><th></th>${plan.cols.map(c => `<th>${colLbl(c)}</th>`).join('')}</tr></thead><tbody>
       ${hcN.flatMap(x => Object.keys(x.R).map(L => `<tr><td class="fct-tn">${x.wh} · ${esc(L)}</td>${plan.cols.map(c => `<td>${fInt(x.R[L][c.key])}</td>`).join('')}</tr>`)).join('')}</tbody></table></div>` : '';
     const nBad = ins.filter(t => t.lvl === 'bad').length;
+    const ps3 = planSummary3(plan, calc);
     main.innerHTML = `<div class="fct-help"><b>WK${plan.wk}</b> · ${d0.getDate()} ${MES[d0.getMonth()]} – ${d1.getDate()} ${MES[d1.getMonth()]} ${d1.getFullYear()} · ${esc(plan.src)} · verde ≥${CFG.planGreen}% · amarillo ≥${CFG.planYellow}%</div>
       <div class="fct-kpis">${kp}</div>
       <div class="fct-card"><div class="fct-sec">Plan vs real por turno — <select id="wp-flow">${calc.filter(r => r.found).map(r => `<option value="${r.f.k}" ${r.f.k === WPS.flow ? 'selected' : ''}>${esc(r.f.n)}</option>`).join('')}</select></div><div class="fct-cv"><canvas id="wp-c1"></canvas></div></div>
+      ${ps3 ? `<div class="fct-s3g">${sum3Html('🎯 En corto · plan WK' + plan.wk, '#0a84ff', ps3)}</div>` : ''}
       <div class="fct-sec" style="margin-top:4px">Cumplimiento por turno <span class="fct-mut">(real ÷ plan del turno; el turno en curso se compara contra lo esperado a esta hora)</span></div>${mtx}
       ${hcT}
       ${insButton('wp-insbox', !!WPS.insOpen, nBad)}
@@ -1689,6 +1893,164 @@
     download(new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), name);
   }
 
+  /* =====================================================================
+   *  REPORTE SEMANAL: MEJOR RATE POR AA (solo descargable, sin dashboard)
+   *  Fuente: Function Rollup en CSV por empleado.
+   *  Por turno: una consulta Intraday por turno (Day 07:00–19:00, Night 19:00–05:30)
+   *  agrupadas en Front (inicia dom–mié) / Back (inicia mié–sáb); el miércoles cuenta en ambos.
+   * ===================================================================== */
+  function aaAgg(text, keepAll) {
+    const rows = parseCSV(text); if (!rows.length || /^\s*</.test(text)) throw new Error('FCLM no devolvió el CSV del Function Rollup');
+    const H = rows[0].map(x => x.trim()); const ix = n => H.indexOf(n);
+    const I = { fn: ix('Function Name'), id: ix('Employee Id'), name: ix('Name'), mgr: ix('Manager'), type: ix('Employee Type'),
+      hrs: H.findIndex(x => /^Paid Hours-Total/i.test(x)), act: ix('Job Action'), jobs: ix('Jobs'), ut: ix('Unit Type'), size: ix('Size'), units: ix('Units') };
+    if (I.id < 0 || I.hrs < 0 || I.jobs < 0) throw new Error('Formato inesperado del Function Rollup (CSV)');
+    const E = new Map(), seenH = new Set(), seenJ = new Set();
+    for (let i = 1; i < rows.length; i++) {
+      const R = rows[i]; if (R.length < H.length - 1) continue;
+      const id = R[I.id];
+      let e = E.get(id); if (!e) { e = { id, name: R[I.name], mgr: R[I.mgr], type: R[I.type], h: 0, jobs: 0, units: 0 }; E.set(id, e); }
+      const hk = id + '|' + R[I.fn];                       // horas: una vez por función
+      if (!seenH.has(hk)) { seenH.add(hk); e.h += num(R[I.hrs]) || 0; }
+      const jk = hk + '|' + R[I.act];                      // jobs: una vez por acción
+      if (!seenJ.has(jk)) { seenJ.add(jk); e.jobs += num(R[I.jobs]) || 0; }
+      if (/^total$/i.test(R[I.size]) && /^each$/i.test(R[I.ut])) e.units += num(R[I.units]) || 0;
+    }
+    const all = [...E.values()]; return keepAll ? all : all.filter(e => e.h > 0 && !/^0+$/.test(e.id));
+  }
+  const QUADS = ['Front Day', 'Front Night', 'Back Day', 'Back Night'];
+  const AA_MODES = [['ALL', 'Semana completa (todos los turnos)'], ['Q4', 'Por turno: Front/Back · Day/Night por separado']].concat(QUADS.map(q => [q, 'Solo ' + q]));
+  function weekShiftWins(ws) {
+    const now = new Date(), out = [];
+    for (let d = 0; d < 7; d++) for (const sh of ['D', 'N']) {
+      const date = iso(addDays(parseISO(ws), d)); const { st, en } = shiftWin(date, sh);
+      if (st >= now) continue;
+      const e = new Date(Math.min(en.getTime(), now.getTime())); e.setMinutes(Math.floor(e.getMinutes() / 15) * 15, 0, 0);
+      if (e > st) out.push({ date, sh, qs: quadsOf(date, sh), st, en: e, done: en <= now });
+    }
+    return out;
+  }
+  const AA_CACHE = new Map(); // solo en memoria: periodos ya cerrados no se vuelven a pedir en la misma sesión
+  async function aaFetch(url, keep) {
+    if (AA_CACHE.has(url)) return AA_CACHE.get(url);
+    const r = aaAgg(await fetchText(url)); if (keep) AA_CACHE.set(url, r); return r;
+  }
+  async function aaWeekData(ws, mode, onProg) {
+    mode = mode || 'ALL';
+    const procs = CFG.nodes.flatMap(wh => (NODES[wh] ? NODES[wh].fr : []).map(f => ({ wh, f: frOf(wh, f.k), pr: procOf(wh, f.k), groups: [] })));
+    const frBase = x => BASE() + '/reports/functionRollup?reportFormat=CSV&warehouseId=' + x.wh + '&processId=' + x.f.pid;
+    const jobs = [];
+    if (mode === 'ALL') procs.forEach(x => jobs.push({ x, qs: ['Semana completa'], url: frBase(x) + '&spanType=Week&startDateWeek=' + slash(ws), keep: isFinal('W', ws) }));
+    else {
+      const wins = weekShiftWins(ws).filter(w => mode === 'Q4' || w.qs.includes(mode));
+      if (!wins.length) throw new Error('Ese turno todavía no ha empezado en la semana elegida.');
+      procs.forEach(x => wins.forEach(w => jobs.push({ x, qs: mode === 'Q4' ? w.qs : [mode], url: frBase(x) + '&spanType=Intraday&startDate=' + tstamp(w.st) + '&endDate=' + tstamp(w.en), keep: w.done })));
+    }
+    const acc = new Map(); const qs = new Set(jobs.flatMap(j => j.qs));
+    let i = 0, done = 0;
+    const worker = async () => {
+      while (i < jobs.length) {
+        const j = jobs[i++]; const aas = await aaFetch(j.url, j.keep);
+        let m = acc.get(j.x); if (!m) acc.set(j.x, m = new Map());
+        for (const q of j.qs) {
+          let g = m.get(q); if (!g) m.set(q, g = new Map());
+          for (const e of aas) { const o = g.get(e.id); if (o) { o.h += e.h; o.jobs += e.jobs; o.units += e.units; o.n++; } else g.set(e.id, Object.assign({}, e, { n: 1 })); }
+        }
+        done++; if (onProg) onProg(done, jobs.length);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, Math.max(1, CFG.conc | 0)) }, worker));
+    const order = mode === 'ALL' ? ['Semana completa'] : QUADS.filter(q => qs.has(q));
+    for (const x of procs) {
+      const m = acc.get(x) || new Map();
+      x.groups = order.map(q => ({ q, aas: [...(m.get(q) || new Map()).values()].map(e => Object.assign(e, { rate: (x.f.kind === 'UPH' ? e.units : e.jobs) / e.h })) }));
+    }
+    return procs;
+  }
+  async function exportAAReport(ws, minH, mode, onProg) {
+    mode = mode || 'ALL';
+    const X = getXLSX(); if (!X) throw new Error('No se cargó la librería de Excel');
+    const data = await aaWeekData(ws, mode, onProg);
+    const byQ = mode !== 'ALL';
+    const wk = amzWeek(parseISO(ws)).wk, we = iso(addDays(parseISO(ws), 6)), live = !isFinal('W', ws);
+    const r1 = v => v == null || !isFinite(v) ? null : Math.round(v * 10) / 10;
+    const T = q => byQ ? [q] : [];
+    const modeTxt = mode === 'ALL' ? 'todos los turnos' : mode === 'Q4' ? 'por turno (Front/Back · Day/Night)' : mode;
+    const wb = X.utils.book_new(); const best = new Map(); const top = []; let nAA = 0;
+    const res = [[`Mejor rate por AA — WK${wk} (${ws} a ${we}) · ${modeTxt}${live ? ' · semana en curso, datos parciales' : ''}`],
+      [`Solo AAs con al menos ${minH} h en el proceso${byQ ? ' dentro del turno' : ''}. Rate = UPH (unidades/hora) en RC Sort y JPH (cajas, totes o tarimas por hora) en el resto. Meta = la configurada en Ajustes.`]];
+    if (byQ) res.push(['Turnos: Day 07:00–19:00 · Night 19:00–05:30 (cuenta en el día en que inicia). Front = inicia de domingo a miércoles · Back = de miércoles a sábado: el miércoles cuenta en AMBOS (por eso "Horas en estos procesos" de Mejor por AA suma ese día dos veces). La ventana 05:30–07:00 (fuera de turno) no entra en ningún turno.']);
+    res.push([], ['Nodo', 'Proceso'].concat(T('Turno'), ['Tipo de rate', 'Meta', 'Rate del sitio', '% sitio vs meta', 'AAs evaluados', 'AAs en meta', '% AAs en meta', 'Mejor AA', 'Manager', 'Rate mejor AA', 'Mediana AAs', `AAs con menos de ${minH} h`]));
+    for (const x of data) {
+      const k = x.f.kind, plan = x.f.plan || null, name = x.wh + ' ' + (x.pr ? x.pr.n : x.f.k);
+      const sh = [T('Turno').concat(['#', 'Employee Id', 'Nombre', 'Manager', 'Tipo'], byQ ? ['Turnos trabajados'] : [], ['Horas', 'Jobs', 'Unidades', 'JPH', 'UPH', `Rate (${k})`, '% vs meta', '% vs sitio'])];
+      for (const g of x.groups) {
+        const tH = sum(g.aas.map(e => e.h)), site = tH ? sum(g.aas.map(e => k === 'UPH' ? e.units : e.jobs)) / tH : null;
+        const ok = g.aas.filter(e => e.h >= minH).sort((a, b) => b.rate - a.rate);
+        const med = ok.length ? ok[Math.floor((ok.length - 1) / 2)].rate : null;
+        const inM = plan ? ok.filter(e => e.rate >= plan).length : null;
+        res.push([x.wh, x.pr ? x.pr.n : x.f.k].concat(T(g.q), [k, plan, r1(site), plan && site ? r1(site / plan * 100) : null, ok.length, inM, inM != null && ok.length ? r1(inM / ok.length * 100) : null,
+          ok[0] ? ok[0].name : '', ok[0] ? ok[0].mgr : '', ok[0] ? r1(ok[0].rate) : null, r1(med), g.aas.length - ok.length]));
+        ok.forEach((e, i) => sh.push(T(g.q).concat([i + 1, e.id, e.name, e.mgr, e.type], byQ ? [e.n] : [], [r1(e.h), e.jobs, e.units, r1(e.jobs / e.h), r1(e.units / e.h), r1(e.rate), plan ? r1(e.rate / plan * 100) : null, site ? r1(e.rate / site * 100) : null])));
+        if (byQ) ok.slice(0, 10).forEach((e, i) => top.push([g.q, name, k, i + 1, e.id, e.name, e.mgr, e.n, r1(e.h), r1(e.rate), plan ? r1(e.rate / plan * 100) : null]));
+        nAA += ok.length;
+        ok.forEach(e => { let b = best.get(e.id); if (!b) best.set(e.id, b = { e, l: [] }); b.l.push({ name, q: g.q, k, rate: e.rate, pct: plan ? e.rate / plan * 100 : null, h: e.h }); });
+      }
+      const s = X.utils.aoa_to_sheet(sh);
+      s['!cols'] = (byQ ? [12] : []).concat([4, 12, 28, 24, 8], byQ ? [9] : [], [8, 9, 10, 8, 8, 10, 10, 10]).map(w => ({ wch: w }));
+      if (sh.length > 1) s['!autofilter'] = { ref: 'A1:' + X.utils.encode_col(sh[0].length - 1) + sh.length };
+      X.utils.book_append_sheet(wb, s, name.replace(/[[\]:*?/\\]/g, '').slice(0, 31));
+    }
+    const aa = [...best.values()].map(b => {
+      const t = b.l.slice().sort((p, q) => (q.pct == null ? -1 : q.pct) - (p.pct == null ? -1 : p.pct))[0];
+      return [b.e.id, b.e.name, b.e.mgr, new Set(b.l.map(z => z.name)).size, t.name].concat(T(t.q), [t.k, r1(t.rate), r1(t.pct), r1(t.h), r1(sum(b.l.map(z => z.h)))]);
+    }).sort((p, q) => (q[q.length - 3] == null ? -1 : q[q.length - 3]) - (p[p.length - 3] == null ? -1 : p[p.length - 3]));
+    const ah = ['Employee Id', 'Nombre', 'Manager', 'Procesos', 'Mejor proceso (vs su meta)'].concat(T('Turno'), ['Tipo', 'Rate', '% vs meta', 'Horas en ese proceso', 'Horas en estos procesos']);
+    const sa = X.utils.aoa_to_sheet([ah].concat(aa));
+    sa['!cols'] = [12, 28, 24, 9, 30].concat(byQ ? [12] : [], [6, 8, 10, 12, 14]).map(w => ({ wch: w }));
+    if (aa.length) sa['!autofilter'] = { ref: 'A1:' + X.utils.encode_col(ah.length - 1) + (aa.length + 1) };
+    const sr = X.utils.aoa_to_sheet(res); sr['!cols'] = [6, 28].concat(byQ ? [12] : [], [8, 7, 10, 10, 9, 9, 9, 28, 24, 10, 10, 12]).map(w => ({ wch: w }));
+    X.utils.book_append_sheet(wb, sa, 'Mejor por AA'); X.utils.book_append_sheet(wb, sr, 'Resumen');
+    const lead = ['Resumen'];
+    if (byQ) {
+      const th = [['Turno', 'Proceso', 'Tipo', '#', 'Employee Id', 'Nombre', 'Manager', 'Turnos trabajados', 'Horas', 'Rate', '% vs meta']];
+      const st = X.utils.aoa_to_sheet(th.concat(top));
+      st['!cols'] = [12, 30, 6, 4, 12, 28, 24, 9, 8, 8, 10].map(w => ({ wch: w }));
+      if (top.length) st['!autofilter'] = { ref: 'A1:K' + (top.length + 1) };
+      X.utils.book_append_sheet(wb, st, 'Top 10 por turno'); lead.push('Top 10 por turno');
+    }
+    lead.push('Mejor por AA');
+    wb.SheetNames = lead.concat(wb.SheetNames.filter(n => !lead.includes(n)));
+    const sfx = mode === 'ALL' ? '' : mode === 'Q4' ? '_por_turno' : '_' + mode.replace(/\s+/g, '');
+    xlsxDownload(X, wb, `Rate_por_AA_WK${wk}_${ws}${sfx}.xlsx`);
+    return { aas: best.size, rows: nAA };
+  }
+  function openAAReport() {
+    const { body } = modal('fct-aa', '👤 Mejor rate por AA <small>Excel semanal</small>');
+    const cur = weekStart(today0());
+    const weeks = Array.from({ length: 12 }, (_, i) => iso(addDays(cur, -7 * i)));
+    const procs = CFG.nodes.flatMap(wh => NODES[wh].fr.map(f => wh + ' ' + procOf(wh, f.k).n)).join(', ');
+    const md = CFG.aaMode || 'ALL';
+    body.innerHTML = `<div class="fct-form">
+      <div class="fct-help">Descarga un Excel con el ranking de AAs por rate de la semana: ${esc(procs)}.</div>
+      <label>Semana <select id="aa-wk">${weeks.map((w, i) => `<option value="${w}" ${i === 1 ? 'selected' : ''}>${pLabel('W', w)}${i === 0 ? ' · en curso' : ''}</option>`).join('')}</select></label>
+      <label>Turno <select id="aa-md">${AA_MODES.map(o => `<option value="${o[0]}" ${o[0] === md ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></label>
+      <div class="fct-note">Front = turnos que inician de domingo a miércoles · Back = de miércoles a sábado (el miércoles cuenta en ambos) · Day 07:00–19:00 · Night 19:00–05:30. "Por turno" agrega la hoja <b>Top 10 por turno</b>.</div>
+      <label>Mínimo de horas en el proceso <input type="number" id="aa-min" min="0" step="0.5" value="${CFG.aaMinH}"> <span class="fct-mut">opcional · evita que alguien con pocos minutos salga #1</span></label>
+      <div class="fct-row"><button class="fct-btn pri" id="aa-go">⬇ Descargar Excel</button><span class="fct-sync" id="aa-st"></span></div></div>`;
+    const go = body.querySelector('#aa-go'), st = body.querySelector('#aa-st');
+    go.onclick = async () => {
+      go.disabled = true; st.textContent = 'Consultando FCLM…';
+      const minH = Math.max(0, +body.querySelector('#aa-min').value || 0), mode = body.querySelector('#aa-md').value;
+      try {
+        const r = await exportAAReport(body.querySelector('#aa-wk').value, minH, mode, (d, t) => { st.textContent = `Consultando FCLM… ${d}/${t}`; });
+        st.textContent = `Listo · ${r.aas} AAs evaluados`;
+        if (minH !== CFG.aaMinH || mode !== CFG.aaMode) { CFG.aaMinH = minH; CFG.aaMode = mode; saveCfg(); }
+      } catch (e) { console.error(e); st.textContent = 'Error: ' + e.message; }
+      finally { go.disabled = false; }
+    };
+  }
+
   /* ----------------------------- Excel de tendencias ----------------------------- */
   async function exportExcel() {
     const X = getXLSX(); if (!X) throw new Error('No se cargó la librería de Excel');
@@ -1729,6 +2091,634 @@
   }
 
   /* ----------------------------- estilos y arranque ----------------------------- */
+  /* =====================================================================
+   *  ENFOQUE: comparar periodos, cuadrantes y turnos concretos de UN proceso
+   *  Cuadrantes (el miércoles cuenta en AMBOS):
+   *    Front Day   dom 07:00 → mié 19:00      Back Day    mié 07:00 → sáb 19:00
+   *    Front Night dom 19:00 → jue 05:30      Back Night  mié 19:00 → dom 05:30
+   * ===================================================================== */
+  const DAYN = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
+  const dLbl = (date, sh) => DAYN[parseISO(date).getDay()] + ' ' + parseISO(date).getDate() + '-' + MES[parseISO(date).getMonth()] + (sh === 'D' ? ' ☀' : ' 🌙');
+  const SUPMAP = { sort: ['sortSup', false], toTot: ['toSup', true], rcv: ['rcvSup', true] }; // [clave de soporte, ¿el total ya lo incluye?]
+  function defFocus() {
+    const a0 = addDays(weekStart(today0()), -7);
+    return { wh: CFG.nodes[0], k: 'sort', m: 'pct', q: 'ALL', days: [0, 1, 2, 3, 4, 5, 6], A: { from: iso(a0), to: iso(addDays(a0, 6)) }, useB: false, B: { from: iso(addDays(a0, -7)), to: iso(addDays(a0, -1)) }, insOpen: false };
+  }
+  const FS = Object.assign(defFocus(), GS.get('focus', {}));
+  const saveFS = () => GS.set('focus', { wh: FS.wh, k: FS.k, m: FS.m, q: FS.q, days: FS.days, A: FS.A, useB: FS.useB, B: FS.B, insOpen: FS.insOpen });
+  function fixFS() {
+    if (!NODES[FS.wh]) FS.wh = CFG.nodes[0];
+    if (!procOf(FS.wh, FS.k)) FS.k = NODES[FS.wh].def[1] || NODES[FS.wh].procs[0].k;
+    if (!METRICS[FS.m] || METRICS[FS.m].fr && !frOf(FS.wh, FS.k) || FS.m === 'yoy' || FS.m === 'pl') FS.m = 'pct';
+    if (FS.q !== 'ALL' && !QUADS.includes(FS.q)) FS.q = 'ALL';
+    if (!Array.isArray(FS.days) || !FS.days.length) FS.days = [0, 1, 2, 3, 4, 5, 6];
+    for (const r of [FS.A, FS.B]) { if (!r.from || !r.to) { const d = defFocus(); r.from = d.A.from; r.to = d.A.to; } if (r.from > r.to) { const t = r.from; r.from = r.to; r.to = t; } }
+  }
+  let FCH = [];
+  const killFCharts = () => { FCH.forEach(c => { try { c.destroy(); } catch (e) { /* */ } }); FCH = []; };
+  function focusShifts(wh, from, to, q, days) {
+    const S = allSnaps(), out = [], now = new Date();
+    for (let d = parseISO(from), e = parseISO(to); d <= e; d = addDays(d, 1)) {
+      const date = iso(d); if (days && !days.includes(d.getDay())) continue;
+      for (const sh of ['D', 'N']) {
+        if (!inQuad(date, sh, q) || shiftWin(date, sh).st >= now) continue;
+        const s = S[skey(wh, 'T' + sh, date)]; out.push({ date, sh, s: s && !s.empty ? s : null, miss: !s });
+      }
+    }
+    return out;
+  }
+  function focusPeriod(r) {
+    const { wh, k, m } = FS;
+    const sh = focusShifts(wh, r.from, r.to, FS.q, FS.days);
+    const rows = sh.filter(x => x.s).map(x => { const a = aggSnaps([x.s], k); return Object.assign({}, x, { a, val: aggVal(a, m, wh, k), qs: quadsOf(x.date, x.sh) }); }).filter(x => x.a.n || x.a.nf);
+    const quads = QUADS.map(q => { const hv = focusShifts(wh, r.from, r.to, q, FS.days).filter(x => x.s); const ag = aggSnaps(hv.map(x => x.s), k); return { q, agg: ag, val: aggVal(ag, m, wh, k) }; });
+    return { r, rows, miss: sh.filter(x => x.miss).length, tot: sh.length, agg: aggSnaps(rows.map(x => x.s), k), quads };
+  }
+  function focus3(PA, PB) {
+    const { wh, k } = FS, pr = procOf(wh, k), a = PA.agg; if (!a.n) return null;
+    const hasPlan = a.pct != null, qv = z => hasPlan ? z.agg.pct : z.agg.r, sfx = hasPlan ? '%' : '', pts = hasPlan ? ' pts' : '';
+    let ex = '';
+    const qa = PA.quads.filter(z => z.agg.n && qv(z) != null);
+    if (PB && PB.agg.n) {
+      const ds = qa.map(z => { const zb = PB.quads.find(y => y.q === z.q); return qv(zb) != null ? { q: z.q, d: qv(z) - qv(zb) } : null; }).filter(Boolean);
+      if (ds.length) { const w = ds.reduce((x, y) => y.d < x.d ? y : x), b = ds.reduce((x, y) => y.d > x.d ? y : x);
+        ex = (w.d < 0 ? `Por cuadrante, la mayor caída es ${w.q} (${fSign(w.d)}${pts})` : 'Ningún cuadrante cayó') + (b.d > 0 ? `${w.d < 0 ? ' y' : ';'} la mayor mejora ${b.q} (${fSign(b.d)}${pts})` : '') + '.'; }
+    } else if (qa.length >= 2) {
+      const lo = qa.reduce((x, y) => qv(y) < qv(x) ? y : x), hi = qa.reduce((x, y) => qv(y) > qv(x) ? y : x);
+      ex = `El cuadrante más débil es ${lo.q} (${f1(qv(lo))}${sfx}) y el más fuerte ${hi.q} (${f1(qv(hi))}${sfx}).`;
+    }
+    const norm = z => Object.assign({}, z, { v: z.n ? z.v / z.n : 0, h: z.n ? z.h / z.n : 0 });
+    const dhs = PA.rows.map(x => x.a.dhv).filter(x => x != null);
+    const L = explain3({ name: wh + ' · ' + pr.n + (FS.q !== 'ALL' ? ' · ' + FS.q : ''), cur: Object.assign(norm(a), { dhv: a.dhv }), prev: PB && PB.agg.n ? norm(PB.agg) : null, prevLbl: 'periodo B',
+      per: 'turno', perP: 'turnos', horizon: 6, perShift: true, vals: PA.rows.map(x => hasPlan ? x.a.pct : x.a.r), dhPer: dhs.length ? avg(dhs) : null, extraWhy: ex });
+    return L;
+  }
+  function focusDetail(PA, PB) {
+    const { wh, k, m } = FS, M = METRICS[m], sfx = M.u === '%' ? '%' : M.u === 'h' ? ' h' : '', out = [];
+    const rng = (P, n) => `Periodo ${n}: ${P.r.from} → ${P.r.to} · ${P.agg.n} turnos con actividad de ${P.tot}${P.miss ? ` (${P.miss} sin descargar: pulsa ⟳ Actualizar)` : ''}.`;
+    out.push({ lvl: PA.miss ? 'warn' : 'info', t: rng(PA, 'A') }); if (PB) out.push({ lvl: PB.miss ? 'warn' : 'info', t: rng(PB, 'B') });
+    PA.quads.forEach(z => { const zb = PB && PB.quads.find(y => y.q === z.q); const vb = zb ? zb.val : null;
+      out.push({ lvl: 'info', t: `${z.q}: ${z.val == null ? 'sin datos' : M.f(z.val) + sfx + ' (' + z.agg.n + ' turnos)'}${PB ? ` · B: ${vb == null ? '—' : M.f(vb) + sfx}${z.val != null && vb != null ? ' · cambio ' + fSign(z.val - vb, M.f) : ''}` : ''}` }); });
+    const R = PA.rows.filter(x => x.val != null);
+    if (R.length >= 3) {
+      const best = R.reduce((x, y) => (M.hi === false ? y.val < x.val : y.val > x.val) ? y : x), worst = R.reduce((x, y) => (M.hi === false ? y.val > x.val : y.val < x.val) ? y : x);
+      out.push({ lvl: 'info', t: `Mejor turno: ${dLbl(best.date, best.sh)} (${M.f(best.val)}${sfx}). Turno más bajo: ${dLbl(worst.date, worst.sh)} (${M.f(worst.val)}${sfx}).` });
+    }
+    if (R.length >= 10) {
+      const by = [0, 1, 2, 3, 4, 5, 6].map(d => ({ d, v: avg(R.filter(x => parseISO(x.date).getDay() === d).map(x => x.val)) })).filter(x => x.v != null);
+      if (by.length >= 4) { const lo = by.reduce((x, y) => (M.hi === false ? y.v > x.v : y.v < x.v) ? y : x), hi = by.reduce((x, y) => (M.hi === false ? y.v < x.v : y.v > x.v) ? y : x); out.push({ lvl: 'info', t: `Por día de inicio del turno: más fuerte ${DAYN[hi.d]} (${M.f(hi.v)}${sfx}), más débil ${DAYN[lo.d]} (${M.f(lo.v)}${sfx}).` }); }
+    }
+    const sp = SUPMAP[k]; if (sp && procOf(wh, sp[0])) {
+      const snaps = PA.rows.map(x => x.s), ag = aggSnaps(snaps, sp[0]);
+      if (ag.h > 0 && PA.agg.h > 0) { const share = sp[1] ? ag.h / PA.agg.h * 100 : ag.h / (ag.h + PA.agg.h) * 100;
+        out.push({ lvl: share >= 15 ? 'warn' : 'info', t: `Horas de soporte (${procOf(wh, sp[0]).n}): ${fInt(ag.h)} h = ${f1(share)}% de las horas del proceso${sp[1] ? '' : ' + soporte'}.${share >= 15 ? ' Es alto: el soporte pesa en el rate.' : ''}` }); }
+    }
+    const dA = aggVal(PA.agg, 'den', wh, k), dB = PB ? aggVal(PB.agg, 'den', wh, k) : null;
+    if (dA != null) out.push({ lvl: 'info', t: `Densidad (unidades por job): ${f2(dA)}${dB != null ? ` vs ${f2(dB)} en B (${sgp(pcg(dA, dB), 1)}). Si baja, baja el UPH aunque se trabaje al mismo ritmo.` : '.'}` });
+    if (PB && PB.agg.n) out.push({ lvl: 'info', t: `Volumen por turno: A ${fInt(PA.agg.v / PA.agg.n)} vs B ${fInt(PB.agg.v / PB.agg.n)} (${sgp(pcg(PA.agg.v / PA.agg.n, PB.agg.v / PB.agg.n), 1)}). Horas por turno: A ${f1(PA.agg.h / PA.agg.n)} vs B ${f1(PB.agg.h / PB.agg.n)}.` });
+    return out;
+  }
+  function focusJobs(force) {
+    const rs = [FS.A].concat(FS.useB ? [FS.B] : []), fk = frOf(FS.wh, FS.k) ? [FS.k] : [], seen = new Set(), out = [];
+    for (const r of rs) for (const j of rangeJobs([FS.wh], ['TD', 'TN'], r.from, r.to, { force, frKeys: fk })) { const key = j.span + j.start; if (!seen.has(key)) { seen.add(key); out.push(j); } }
+    return out;
+  }
+  function openFocus() {
+    const { fresh } = modal('fct-focus', '🔎 Enfoque <small>comparar periodos y turnos de un proceso</small>');
+    if (fresh) onSync(end => { const m = document.getElementById('fct-focus'); if (!m || m.style.display === 'none') return; if (end || SYNC.done <= 1 || SYNC.done % 10 === 0) renderFocus(); else updFProg(); });
+    renderFocus();
+  }
+  function updFProg() {
+    const p = document.getElementById('fct-fprog'), s = document.getElementById('fct-fst');
+    if (p) { p.style.display = SYNC.running ? '' : 'none'; p.firstChild.style.width = (SYNC.total ? Math.round(SYNC.done / SYNC.total * 100) : 0) + '%'; }
+    if (s) s.textContent = syncStatus();
+  }
+  function renderFocus() {
+    const mo = document.getElementById('fct-focus'); if (!mo) return;
+    fixFS(); killFCharts();
+    const body = mo.querySelector('.fct-body'), keep = body.scrollTop;
+    const { wh, k, m } = FS, M = METRICS[m], pr = procOf(wh, k), sfx = M.u === '%' ? '%' : M.u === 'h' ? ' h' : '';
+    const PA = focusPeriod(FS.A), PB = FS.useB ? focusPeriod(FS.B) : null, miss = PA.miss + (PB ? PB.miss : 0);
+    const acts = mo.querySelector('.fct-acts');
+    acts.innerHTML = `<span class="fct-sync" id="fct-fst">${esc(syncStatus())}</span>
+      <button class="fct-btn pri${miss && !SYNC.running ? ' pulse' : ''}" data-a="ref" title="Descarga los turnos que falten; si ya está todo, vuelve a cargar ambos periodos">${SYNC.running ? '⏹ Detener' : '⟳ Actualizar datos'}${miss && !SYNC.running ? ` (${miss} por bajar)` : ''}</button>
+      <button class="fct-btn" data-a="xls">⬇ Excel</button>`;
+    acts.querySelector('[data-a=ref]').onclick = () => {
+      if (SYNC.running) { SYNC.cancel = true; toast('Deteniendo después de las consultas en curso…'); return; }
+      let jobs = focusJobs(false); if (!jobs.length) jobs = focusJobs(true);
+      if (!jobs.length) return toast('No hay turnos para descargar en esos periodos.');
+      if (jobs.length > 400 && !confirm(`Se van a descargar ${jobs.length} reportes por turno. ¿Continuar?`)) return;
+      sync({ jobs });
+    };
+    acts.querySelector('[data-a=xls]').onclick = () => exportFocusExcel(PA, PB).catch(e => toast('Error al exportar: ' + e.message, 7000));
+    const wks = Array.from({ length: 14 }, (_, i) => iso(addDays(weekStart(today0()), -7 * i)));
+    const wkSel = id => `<select data-wk="${id}"><option value="">Semana…</option>${wks.map(w => `<option value="${w}">${pLabel('W', w)}</option>`).join('')}</select>`;
+    const seg = (g, opts, cur) => `<div class="fct-seg" data-g="${g}">${opts.map(o => `<button data-v="${o[0]}" class="${o[0] === cur ? 'on' : ''}">${o[1]}</button>`).join('')}</div>`;
+    const mets = Object.keys(METRICS).filter(x => x !== 'yoy' && x !== 'pl' && (!METRICS[x].fr || frOf(wh, k)));
+    body.innerHTML = `<div class="fct-prog" id="fct-fprog" style="${SYNC.running ? '' : 'display:none'}"><div style="width:${SYNC.total ? Math.round(SYNC.done / SYNC.total * 100) : 0}%"></div></div>
+      <div class="fct-bar"><span class="fct-lb">Nodo</span>${seg('wh', CFG.nodes.map(n => [n, n]), wh)}
+        <span class="fct-lb">Proceso</span><select id="ff-k">${NODES[wh].procs.map(p => `<option value="${p.k}" ${p.k === k ? 'selected' : ''}>${esc(p.n)}</option>`).join('')}</select>
+        <span class="fct-lb">Métrica</span><select id="ff-m">${mets.map(x => `<option value="${x}" ${x === m ? 'selected' : ''}>${METRICS[x].n}</option>`).join('')}</select></div>
+      <div class="fct-bar"><span class="fct-lb">Cuadrante</span>${seg('q', [['ALL', 'Todos']].concat(QUADS.map(q => [q, q])), FS.q)}
+        <span class="fct-lb">Día en que inicia el turno</span>${DAYN.map((d, i) => `<span class="fct-chip${FS.days.includes(i) ? ' on' : ''}" data-day="${i}">${d}</span>`).join('')}</div>
+      <div class="fct-note">Front Day: dom 07:00 → mié 19:00 · Back Day: mié 07:00 → sáb 19:00 · Front Night: dom 19:00 → jue 05:30 · Back Night: mié 19:00 → dom 05:30. <b>El miércoles cuenta en Front y en Back.</b></div>
+      <div class="fct-bar"><span class="fct-lb" style="color:#0a84ff">Periodo A</span><input type="date" data-d="A.from" value="${FS.A.from}"><input type="date" data-d="A.to" value="${FS.A.to}">${wkSel('A')}
+        <label class="fct-chk"><input type="checkbox" id="ff-b" ${FS.useB ? 'checked' : ''}> Comparar con periodo B</label>
+        ${FS.useB ? `<span class="fct-lb" style="color:#ff9f0a">Periodo B</span><input type="date" data-d="B.from" value="${FS.B.from}"><input type="date" data-d="B.to" value="${FS.B.to}">${wkSel('B')}<button class="fct-btn" id="ff-prev" title="B = el periodo anterior con la misma duración que A">B = periodo anterior</button>` : ''}</div>
+      <div id="ff-main" class="fct-main"></div>`;
+    body.querySelectorAll('.fct-seg').forEach(sg => sg.querySelectorAll('button').forEach(b => b.onclick = () => { if (sg.dataset.g === 'wh') { FS.wh = b.dataset.v; FS.k = NODES[FS.wh].def[1]; } else FS.q = b.dataset.v; saveFS(); renderFocus(); }));
+    body.querySelector('#ff-k').onchange = e => { FS.k = e.target.value; saveFS(); renderFocus(); };
+    body.querySelector('#ff-m').onchange = e => { FS.m = e.target.value; saveFS(); renderFocus(); };
+    body.querySelectorAll('[data-day]').forEach(c => c.onclick = () => { const d = +c.dataset.day, i = FS.days.indexOf(d); if (i >= 0) { if (FS.days.length > 1) FS.days.splice(i, 1); } else FS.days.push(d); saveFS(); renderFocus(); });
+    body.querySelectorAll('[data-d]').forEach(i => i.onchange = () => { const [p, f] = i.dataset.d.split('.'); if (i.value) FS[p][f] = i.value; saveFS(); renderFocus(); });
+    body.querySelectorAll('[data-wk]').forEach(s => s.onchange = () => { if (!s.value) return; const r = FS[s.dataset.wk]; r.from = s.value; r.to = iso(addDays(parseISO(s.value), 6)); saveFS(); renderFocus(); });
+    body.querySelector('#ff-b').onchange = e => { FS.useB = e.target.checked; saveFS(); renderFocus(); };
+    const bp = body.querySelector('#ff-prev'); if (bp) bp.onclick = () => { const n = Math.round((parseISO(FS.A.to) - parseISO(FS.A.from)) / 864e5) + 1; FS.B = { from: iso(addDays(parseISO(FS.A.from), -n)), to: iso(addDays(parseISO(FS.A.from), -1)) }; saveFS(); renderFocus(); };
+
+    const main = body.querySelector('#ff-main'), done = () => { body.scrollTop = keep; };
+    if (!PA.agg.n) {
+      main.innerHTML = `<div class="fct-empty"><div style="font-size:40px">🔎</div><h3>${PA.miss ? 'Faltan datos de ese periodo' : 'Sin actividad en ese periodo'}</h3><p>${PA.miss ? `Hay ${PA.miss} turnos sin descargar. Pulsa <b>⟳ Actualizar datos</b> arriba.` : `${esc(pr.n)} no tuvo actividad (o FCLM no la reportó) en ese periodo, cuadrante y días. Prueba con otros filtros.`}</p></div>`; return done();
+    }
+    const vA = aggVal(PA.agg, m, wh, k), vB = PB ? aggVal(PB.agg, m, wh, k) : null, dl = vA != null && vB != null ? vA - vB : null;
+    const dCol = dl == null || M.hi == null ? '#aeaeb2' : ((M.hi === false ? dl < 0 : dl > 0) ? LV.good : LV.bad), isP = m === 'pct' || m === 'jphPct';
+    const kp = (t, col, v, sub) => `<div class="fct-kpi" style="border-left-color:${col}"><div class="fct-kn">${t}</div><div class="fct-kv" style="color:${isP && v != null ? semColor(v) : '#f5f5f7'}">${v == null ? '—' : M.f(v) + sfx}</div><div class="fct-ks">${sub}</div></div>`;
+    const kpis = kp(`A · ${FS.A.from} → ${FS.A.to}`, '#0a84ff', vA, `${PA.agg.n} turnos${PA.miss ? ` · ${PA.miss} sin bajar` : ''}`)
+      + (PB ? kp(`B · ${FS.B.from} → ${FS.B.to}`, '#ff9f0a', vB, `${PB.agg.n} turnos${PB.miss ? ` · ${PB.miss} sin bajar` : ''}`)
+        + `<div class="fct-kpi" style="border-left-color:${dCol}"><div class="fct-kn">Cambio A vs B</div><div class="fct-kv" style="color:${dCol}">${dl == null ? '—' : fSign(dl, M.f) + (M.u === '%' ? ' pts' : sfx)}</div><div class="fct-ks">${vB ? sgp(pcg(vA, vB), 1) + ' relativo' : ''}</div></div>` : '');
+    const L3 = focus3(PA, PB);
+    const det = focusDetail(PA, PB), nBad = det.filter(t => t.lvl === 'bad').length + (L3 ? L3.filter(t => t.lvl === 'bad').length : 0);
+    const rows = [].concat(PA.rows.map(x => Object.assign({ p: 'A' }, x)), PB ? PB.rows.map(x => Object.assign({ p: 'B' }, x)) : []).sort((a, b) => a.p === b.p ? (a.date + a.sh < b.date + b.sh ? -1 : 1) : (a.p < b.p ? -1 : 1));
+    const tbl = `<div class="fct-tw"><table class="fct-tbl"><thead><tr><th>Turno</th><th>Per.</th><th>Cuadrante</th><th>Volumen</th><th>Horas</th><th>Rate</th><th>% plan</th><th>Δ horas</th><th>${esc(M.n)}</th></tr></thead><tbody>${rows.slice(0, 160).map(x => `<tr><td class="fct-tn">${dLbl(x.date, x.sh)}</td><td style="color:${x.p === 'A' ? '#0a84ff' : '#ff9f0a'}">${x.p}</td><td>${x.qs.join(' + ')}</td><td>${fInt(x.a.v)}</td><td>${f1(x.a.h)}</td><td>${f1(x.a.r)}</td><td style="color:${semColor(x.a.pct)}">${x.a.pct == null ? '—' : f1(x.a.pct) + '%'}</td><td>${x.a.dhv == null ? '—' : fSign(x.a.dhv)}</td><td><b>${x.val == null ? '—' : M.f(x.val) + sfx}</b></td></tr>`).join('')}</tbody></table></div>${rows.length > 160 ? `<div class="fct-note">Se muestran 160 de ${rows.length} turnos; el Excel trae todos.</div>` : ''}`;
+    main.innerHTML = `<div class="fct-kpis">${kpis}</div>
+      <div class="fct-grid2"><div class="fct-card"><div class="fct-sec">${esc(M.n)} por turno · ${esc(pr.n)}${FS.q !== 'ALL' ? ' · ' + FS.q : ''}</div><div class="fct-cv"><canvas id="ff-c2"></canvas></div></div>
+        <div class="fct-card"><div class="fct-sec">${esc(M.n)} por cuadrante</div><div class="fct-cv"><canvas id="ff-c1"></canvas></div></div></div>
+      ${L3 ? `<div class="fct-s3g">${sum3Html('🎯 En corto · ' + wh + ' · ' + pr.n, '#0a84ff', L3)}</div>` : ''}
+      <div class="fct-sec" style="margin-top:2px">Turnos (${rows.length})</div>${tbl}
+      ${insButton('ff-insbox', !!FS.insOpen, nBad)}
+      <div id="ff-insbox" class="fct-ins" style="${FS.insOpen ? '' : 'display:none'}"><div class="fct-insmeta"><b>${esc(M.n)}:</b> ${esc(M.d)}</div>${insItems(det)}</div>`;
+    wireIns(main, 'ff-insbox', () => !!FS.insOpen, o => { FS.insOpen = o; saveFS(); });
+    const C = getChart(); if (!C) { main.querySelectorAll('.fct-cv').forEach(e => { e.innerHTML = '<div class="fct-empty">No se pudo cargar Chart.js.</div>'; }); return done(); }
+    C.defaults.color = '#c7c7cc'; C.defaults.font.family = "-apple-system,'Segoe UI',Roboto,sans-serif";
+    const grid = { color: 'rgba(255,255,255,.06)' }, legend = { position: 'bottom', labels: { boxWidth: 10, font: { size: 10.5 } } };
+    // los turnos de A y B se alinean por posición dentro del periodo (día + turno); si falta uno, queda hueco
+    const slot = (x, r) => Math.round((parseISO(x.date) - parseISO(r.from)) / 864e5) * 2 + (x.sh === 'N' ? 1 : 0);
+    const mA = new Map(PA.rows.map(x => [slot(x, FS.A), x])), mB = PB ? new Map(PB.rows.map(x => [slot(x, FS.B), x])) : new Map();
+    const slots = [...new Set([...mA.keys(), ...mB.keys()])].sort((p, q) => p - q);
+    const ds = [{ label: 'A', data: slots.map(s => mA.has(s) ? mA.get(s).val : null), borderColor: '#0a84ff', backgroundColor: '#0a84ff', tension: .25, spanGaps: true, pointRadius: 3, borderWidth: 2 }];
+    if (PB) ds.push({ label: 'B', data: slots.map(s => mB.has(s) ? mB.get(s).val : null), borderColor: '#ff9f0a', backgroundColor: '#ff9f0a', tension: .25, spanGaps: true, pointRadius: 3, borderWidth: 2, borderDash: [6, 4] });
+    if (isP) ds.push({ label: 'Meta 100%', data: slots.map(() => 100), borderColor: 'rgba(255,255,255,.35)', borderDash: [4, 4], borderWidth: 1, pointRadius: 0 });
+    FCH.push(new C(body.querySelector('#ff-c2'), { type: 'line', data: { labels: slots.map(s => dLbl(iso(addDays(parseISO(FS.A.from), Math.floor(s / 2))), s % 2 ? 'N' : 'D')), datasets: ds },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false }, plugins: { legend, tooltip: { callbacks: { title: it => { const s = slots[it[0].dataIndex], xa = mA.get(s), xb = mB.get(s); return 'A: ' + (xa ? dLbl(xa.date, xa.sh) : '—') + (PB ? ' · B: ' + (xb ? dLbl(xb.date, xb.sh) : '—') : ''); }, label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw) + sfx) } } }, scales: { x: { grid, ticks: { maxRotation: 70, autoSkip: true } }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
+    const qd = [{ label: 'A', data: PA.quads.map(z => z.val), backgroundColor: 'rgba(10,132,255,.75)', borderRadius: 3 }];
+    if (PB) qd.push({ label: 'B', data: PB.quads.map(z => z.val), backgroundColor: 'rgba(255,159,10,.75)', borderRadius: 3 });
+    FCH.push(new C(body.querySelector('#ff-c1'), { type: 'bar', data: { labels: QUADS, datasets: qd }, options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend, tooltip: { callbacks: { label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw) + sfx) } } }, scales: { x: { grid }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
+    done();
+  }
+  async function exportFocusExcel(PA, PB) {
+    const X = getXLSX(); if (!X) throw new Error('No se cargó la librería de Excel');
+    const { wh, k, m } = FS, M = METRICS[m], pr = procOf(wh, k), r1 = v => v == null || !isFinite(v) ? null : Math.round(v * 100) / 100;
+    const L3 = focus3(PA, PB), det = focusDetail(PA, PB), wb = X.utils.book_new();
+    const res = [[`Enfoque · ${wh} · ${pr.n}${FS.q !== 'ALL' ? ' · ' + FS.q : ''}`], ['Métrica', M.n], ['Periodo A', FS.A.from + ' → ' + FS.A.to]];
+    if (PB) res.push(['Periodo B', FS.B.from + ' → ' + FS.B.to]);
+    res.push(['Días de inicio', FS.days.map(d => DAYN[d]).join(', ')], ['Cuadrantes', 'Front Day dom 07:00→mié 19:00 · Back Day mié 07:00→sáb 19:00 · Front Night dom 19:00→jue 05:30 · Back Night mié 19:00→dom 05:30 (el miércoles cuenta en ambos)'], [], ['En corto']);
+    (L3 || []).forEach(x => res.push([x.k, x.t])); res.push([], ['Detalle']); det.forEach(x => res.push(['', x.t]));
+    const sr = X.utils.aoa_to_sheet(res); sr['!cols'] = [{ wch: 18 }, { wch: 140 }]; X.utils.book_append_sheet(wb, sr, 'Resumen');
+    const qh = [['Cuadrante', 'Periodo', 'Turnos', 'Volumen', 'Horas', 'Rate', '% plan', 'Δ horas', M.n]];
+    [['A', PA], ['B', PB]].filter(x => x[1]).forEach(([p, P]) => P.quads.forEach(z => qh.push([z.q, p, z.agg.n, r1(z.agg.v), r1(z.agg.h), r1(z.agg.r), r1(z.agg.pct), r1(z.agg.dhv), r1(z.val)])));
+    X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(qh), 'Cuadrantes');
+    const th = [['Periodo', 'Fecha inicio', 'Día', 'Turno', 'Cuadrante(s)', 'Volumen', 'Horas', 'Rate', '% plan', 'Δ horas', 'Jobs (FR)', 'Unidades (FR)', M.n]];
+    [['A', PA], ['B', PB]].filter(x => x[1]).forEach(([p, P]) => P.rows.forEach(x => th.push([p, x.date, DAYN[parseISO(x.date).getDay()], x.sh === 'D' ? 'Day' : 'Night', x.qs.join(' + '), r1(x.a.v), r1(x.a.h), r1(x.a.r), r1(x.a.pct), r1(x.a.dhv), x.a.nf ? x.a.fj : null, x.a.nf ? x.a.fu : null, r1(x.val)])));
+    const st = X.utils.aoa_to_sheet(th); st['!cols'] = [8, 12, 6, 7, 22, 10, 9, 9, 9, 9, 10, 12, 12].map(w => ({ wch: w })); if (th.length > 1) st['!autofilter'] = { ref: 'A1:M' + th.length };
+    X.utils.book_append_sheet(wb, st, 'Turnos');
+    xlsxDownload(X, wb, `Enfoque_${wh}_${pr.n.replace(/[^\w]+/g, '_')}_${FS.A.from}${PB ? '_vs_' + FS.B.from : ''}.xlsx`);
+  }
+
+  /* =====================================================================
+   *  TURNO EN VIVO: el turno en curso hora por hora, contra lo normal del
+   *  mismo cuadrante y contra el plan semanal, con alertas
+   * ===================================================================== */
+  const LIVE_PROCS = { TLC1: ['rcDA', 'sort', 'pal', 'rwc', 'toTot', 'rcv'], QYY7: ['rcDA', 'toPick', 'pal', 'toTot', 'cti', 'csr'] };
+  const liveProcs = wh => (LIVE_PROCS[wh] || (NODES[wh] ? NODES[wh].def : [])).filter(k => procOf(wh, k));
+  const LS = { busy: false, ts: 0, err: null, pick: 0, node: 'AMB', k: null, alerts: [], insOpen: false, done: 0, total: 0, at: null };
+  let LCH = [];
+  const killLCharts = () => { LCH.forEach(c => { try { c.destroy(); } catch (e) { /* */ } }); LCH = []; };
+  function curShift(now) {
+    now = now || (LS.at ? new Date(LS.at) : new Date());
+    const t = new Date(now); t.setHours(0, 0, 0, 0);
+    const h = now.getHours() + now.getMinutes() / 60;
+    if (h >= 7 && h < 19) return { date: iso(t), sh: 'D' };
+    if (h >= 19) return { date: iso(t), sh: 'N' };
+    return { date: iso(addDays(t, -1)), sh: 'N', gap: h >= 5.5 };
+  }
+  function liveShifts() {
+    const out = [curShift()];
+    while (out.length < 8) { const p = out[out.length - 1]; out.push(p.sh === 'N' ? { date: p.date, sh: 'D' } : { date: iso(addDays(parseISO(p.date), -1)), sh: 'N' }); }
+    return out;
+  }
+  const shKey = s => s.date + '|' + s.sh;
+  const lhKey = (wh, s, i) => 'LH|' + wh + '|' + s.date + '|' + s.sh + '|' + i;
+  function hourWins(s) {
+    const { st, en } = shiftWin(s.date, s.sh), now = new Date(), out = [];
+    for (let a = new Date(st), i = 0; a < en && a < now; a = new Date(a.getTime() + 3600e3), i++) {
+      const bFull = new Date(Math.min(a.getTime() + 3600e3, en.getTime()));
+      const b = new Date(Math.min(bFull.getTime(), now.getTime())); b.setMinutes(Math.floor(b.getMinutes() / 15) * 15, 0, 0);
+      if (b <= a) continue;
+      out.push({ i, a, b, full: b.getTime() === bFull.getTime(), done: bFull.getTime() + 20 * 60e3 < now.getTime(),
+        lbl: pad(a.getHours()) + ':' + pad(a.getMinutes()) + '–' + pad(bFull.getHours()) + ':' + pad(bFull.getMinutes()) });
+    }
+    return out;
+  }
+  async function fetchHour(wh, s, w) {
+    const ppr = parsePPR(await fetchText(pprIntradayUrl(wh, w.a, w.b), 2, 35000));
+    if (!ppr) throw new Error('FCLM no devolvió el CSV de la hora ' + w.lbl);
+    const p = {};
+    for (const k of liveProcs(wh)) { const hit = pickProc(ppr, procOf(wh, k)); if (hit) p[k] = compact(hit.o); }
+    GS.set(lhKey(wh, s, w.i), { ts: Date.now(), done: w.done, b: w.b.getTime(), p });
+  }
+  const liveStatus = () => LS.busy ? `Consultando FCLM… ${LS.done}/${LS.total}`
+    : (LS.ts ? 'Actualizado ' + pad(new Date(LS.ts).getHours()) + ':' + pad(new Date(LS.ts).getMinutes()) + (CFG.liveOn ? ` · se revisa cada ${CFG.liveMin} min` : ' · revisión automática apagada') : 'Sin datos todavía');
+  function updLiveProg() {
+    const e = document.getElementById('fct-lst'); if (e) e.textContent = liveStatus();
+    const p = document.getElementById('fct-lprog'); if (p) { p.style.display = LS.busy ? '' : 'none'; p.firstChild.style.width = (LS.total ? Math.round(LS.done / LS.total * 100) : 0) + '%'; }
+  }
+  async function liveRefresh(force, s0) {
+    if (LS.busy) return;
+    const s = s0 || liveShifts()[LS.pick] || curShift();
+    LS.busy = true; LS.err = null; LS.done = 0; LS.total = 0; renderLive();
+    const jobs = [];
+    for (const wh of CFG.nodes) {
+      if (!NODES[wh]) continue;
+      const snap = GS.get(skey(wh, 'T' + s.sh, s.date));
+      if (force || !snap || !snap.final) jobs.push(() => runShiftJob(wh, s.date, s.sh, NODES[wh].fr.map(f => f.k)));
+      for (const w of hourWins(s)) { const o = GS.get(lhKey(wh, s, w.i)); if (!force && o && o.done) continue; jobs.push(() => fetchHour(wh, s, w)); }
+    }
+    LS.total = jobs.length; let i = 0, errs = 0, last = '';
+    const worker = async () => { while (i < jobs.length) { const j = jobs[i++]; try { await j(); } catch (e) { errs++; last = e.message || String(e); } LS.done++; updLiveProg(); } };
+    try { await Promise.all([worker(), worker(), worker(), worker()]); }
+    finally {
+      LS.busy = false; LS.ts = Date.now(); invalidate();
+      if (errs) LS.err = `${errs} consulta(s) a FCLM fallaron (${last}). Pulsa ⟳ Actualizar para reintentar.`;
+      const lim = iso(addDays(today0(), -3)); for (const k of GS.keys()) if (k.startsWith('LH|') && k.split('|')[2] < lim) GS.del(k);
+      checkLiveAlerts(s);
+      renderLive(); updFab();
+    }
+  }
+  function liveModel(s, wh) {
+    const { st, en } = shiftWin(s.date, s.sh), now = Date.now();
+    const el = Math.max(0, (Math.min(now, en.getTime()) - st.getTime()) / 3600e3), tot = (en - st) / 3600e3;
+    const snap = GS.get(skey(wh, 'T' + s.sh, s.date)), qs = quadsOf(s.date, s.sh);
+    const wins = hourWins(s).map(w => Object.assign({}, w, { r: GS.get(lhKey(wh, s, w.i)) }));
+    const lim = iso(addDays(parseISO(s.date), -42));
+    const base = Object.values(allSnaps()).filter(x => x.wh === wh && x.span === 'T' + s.sh && x.final && !x.empty && x.start < s.date && x.start >= lim && quadsOf(x.start, s.sh).some(q => qs.includes(q)));
+    const procs = liveProcs(wh).map(k => {
+      const pr = procOf(wh, k);
+      const hrs = wins.map(w => { const o = w.r && w.r.p && w.r.p[k]; return o && (o.v || o.h) ? { w, o, pct: o.hp && o.h ? o.hp / o.h * 100 : null, r: o.h ? o.v / o.h : null } : { w, o: null, pct: null, r: null }; });
+      let cur = snap && !snap.empty ? aggSnaps([snap], k) : null;
+      if (!cur || !cur.n) cur = aggSnaps(hrs.filter(x => x.o).map(x => ({ p: { [k]: x.o } })), k);
+      const done = hrs.filter(x => x.o && x.w.full && x.o.h > 0);
+      return { k, pr, cur, base: aggSnaps(base, k), hrs, last: done[done.length - 1] || null };
+    }).filter(x => x.cur.n || x.hrs.some(h => h.o));
+    return { s, wh, st, en, el, tot, qs, procs, nBase: base.length };
+  }
+  function livePlan(s) {
+    const key = planList().find(k => { const p = GS.get(k); return p && p.cols.some(c => c.date === s.date && c.sh === s.sh); });
+    if (!key) return null;
+    const plan = GS.get(key);
+    const rows = planCalc(plan).filter(r => r.found && CFG.nodes.includes(r.f.wh)).map(r => ({ f: r.f, x: r.cells.find(c => c.c.date === s.date && c.c.sh === s.sh) })).filter(r => r.x && r.x.p != null);
+    return rows.length ? { plan, rows } : null;
+  }
+  function live3(M, p, LP) {
+    const el = Math.max(M.el, 0.25), hasPlan = p.cur.pct != null, rem = Math.max(0, M.tot - M.el);
+    const norm = (a, hrs) => Object.assign({}, a, { v: a.v / hrs, h: a.h / hrs });
+    const prev = p.base.n ? norm(p.base, p.base.n * M.tot) : null;
+    const vals = p.hrs.filter(x => x.o && x.w.full).map(x => hasPlan ? x.pct : x.r);
+    const dhs = p.hrs.filter(x => x.o && x.w.full && x.o.hp).map(x => x.o.dh).filter(x => x != null);
+    const ex = [];
+    if (p.last && hasPlan && p.last.pct != null) ex.push(`Última hora completa (${p.last.w.lbl}): ${f1(p.last.pct)}% contra ${f1(p.cur.pct)}% del acumulado.`);
+    const fl = LP && LP.rows.find(r => r.f.wh === M.wh && (r.f.act.p ? r.f.act.p.includes(p.k) : r.f.act.fr === p.k));
+    if (fl && fl.x.v != null && fl.x.pExp) ex.push(`Plan semanal (${fl.f.n}): ${fInt(fl.x.v)} de ${fInt(fl.x.pExp)} ${fl.f.u} esperadas a esta hora (${f1(fl.x.pct)}%).`);
+    const L = explain3({ name: M.wh + ' · ' + p.pr.n, cur: Object.assign(norm(p.cur, el), { dhv: p.cur.dhv }), prev, prevLbl: 'lo normal de ' + M.qs.join('/'),
+      per: 'hora', perP: 'h', horizon: Math.max(1, Math.round(rem)), vals, dhPer: dhs.length ? avg(dhs) : null, extraWhy: ex.join(' ') });
+    if (rem < 0.25) L[2] = { k: 'Hacia dónde', lvl: 'info', t: `Turno cerrado${hasPlan ? ` con ${f1(p.cur.pct)}% de la meta` : ''}${hasPlan && prev && prev.pct != null ? ` (${fSign(p.cur.pct - prev.pct)} pts contra lo normal)` : ''}. Para compararlo con otros turnos usa 🔎 Enfoque.` };
+    return L;
+  }
+  function liveAlerts(s) {
+    const out = [], thr = CFG.liveAlert;
+    for (const wh of CFG.nodes) {
+      if (!NODES[wh]) continue;
+      const M = liveModel(s, wh); if (M.el < 2) continue;
+      for (const p of M.procs) {
+        if (p.cur.pct != null && p.cur.h >= 3 && p.cur.pct < thr)
+          out.push({ key: wh + '|' + p.k + '|acum', lvl: 'bad', t: `${wh} ${p.pr.n}: va en ${f1(p.cur.pct)}% de la meta en el turno${p.base.pct != null ? ` (lo normal: ${f1(p.base.pct)}%)` : ''}.` });
+        else if (p.last && p.last.pct != null && p.last.o.h >= 1 && p.last.pct < thr && (p.base.pct == null || p.last.pct < p.base.pct - 10))
+          out.push({ key: wh + '|' + p.k + '|h' + p.last.w.i, lvl: 'warn', t: `${wh} ${p.pr.n}: la hora ${p.last.w.lbl} cayó a ${f1(p.last.pct)}%${p.base.pct != null ? ` (lo normal: ${f1(p.base.pct)}%)` : ''}.` });
+      }
+    }
+    const LP = livePlan(s);
+    if (LP) for (const r of LP.rows) if (r.x.state === 'cur' && r.x.frac >= 0.2 && r.x.pct != null && r.x.pct < CFG.planYellow)
+      out.push({ key: 'plan|' + r.f.k, lvl: 'bad', t: `Plan semanal · ${r.f.n}: van ${fInt(r.x.v)} de ${fInt(r.x.pExp)} ${r.f.u} esperadas a esta hora (${f1(r.x.pct)}%).` });
+    return out;
+  }
+  function notify(title, text) {
+    try { if (typeof GM_notification === 'function') { GM_notification({ title, text, timeout: 20000, onclick: () => { try { window.focus(); } catch (e) { /* */ } switchView('fct-live'); } }); return; } } catch (e) { /* */ }
+    try { if ('Notification' in window && Notification.permission === 'granted') { const n = new Notification(title, { body: text }); n.onclick = () => { window.focus(); switchView('fct-live'); }; } } catch (e) { /* */ }
+  }
+  function checkLiveAlerts(s, silent) {
+    const cs = curShift(); if (cs.gap || shKey(cs) !== shKey(s)) { if (shKey(cs) !== shKey(s)) return; LS.alerts = []; return; }
+    LS.alerts = liveAlerts(s);
+    if (silent) return;
+    const seen = GS.get('liveSeen', { s: '', k: [] }); if (seen.s !== shKey(s)) { seen.s = shKey(s); seen.k = []; }
+    const fresh = LS.alerts.filter(a => !seen.k.includes(a.key));
+    if (!fresh.length) return;
+    seen.k.push(...fresh.map(a => a.key)); GS.set('liveSeen', seen);
+    toast('🔴 Turno en vivo: ' + fresh[0].t + (fresh.length > 1 ? ` (+${fresh.length - 1} más)` : ''), 9000);
+    if (CFG.liveNotify) notify('FCLM · Turno en vivo', fresh.slice(0, 3).map(a => a.t).join('\n') + (fresh.length > 3 ? `\n+${fresh.length - 3} más` : ''));
+  }
+  function liveTick() {
+    if (!CFG.liveOn || LS.busy || SYNC.running) return;
+    const cs = curShift(); if (cs.gap) { if (LS.alerts.length) { LS.alerts = []; updFab(); } return; }
+    if (Date.now() - LS.ts < CFG.liveMin * 60e3) return;
+    const lk = GS.get('liveLock'); if (lk && lk.id !== TAB && Date.now() - lk.ts < CFG.liveMin * 2 * 60e3) return;
+    GS.set('liveLock', { id: TAB, ts: Date.now() });
+    liveRefresh(false, cs);
+  }
+  function updFab() {
+    const n = LS.alerts.length, b = document.getElementById('fct2-t');
+    if (b) {
+      b.classList.toggle('alert', n > 0);
+      const bb = b.querySelector('.fct-fabb'); if (bb) { bb.style.display = n ? '' : 'none'; bb.textContent = n; }
+      b.title = n ? `${n} alerta(s) del turno en curso · clic para verlas` : 'FCLM: Tendencias · Enfoque · Plan semanal · En vivo · Rate por AA';
+    }
+    document.querySelectorAll('.fct-nav [data-view="fct-live"]').forEach(e => { e.innerHTML = '🔴 En vivo' + (n ? ` <span class="fct-badge">${n}</span>` : ''); });
+  }
+  function liveSel(MS) {
+    for (const M of MS) for (const p of M.procs) if (M.wh + '|' + p.k === LS.k) return { M, p };
+    for (const M of MS) { const p = M.procs.find(x => x.k !== 'rcDA' && x.cur.pct != null) || M.procs[0]; if (p) return { M, p }; }
+    return null;
+  }
+  function openLive() {
+    const { fresh } = modal('fct-live', '');
+    renderLive();
+    if (fresh || Date.now() - LS.ts > 5 * 60e3) liveRefresh(false);
+  }
+  function renderLive() {
+    const mo = document.getElementById('fct-live'); if (!mo || mo.style.display === 'none') return;
+    killLCharts();
+    const body = mo.querySelector('.fct-body'), keep = body.scrollTop;
+    const shs = liveShifts(); if (LS.pick >= shs.length) LS.pick = 0;
+    const s = shs[LS.pick];
+    if (LS.node !== 'AMB' && !CFG.nodes.includes(LS.node)) LS.node = 'AMB';
+    const nodes = LS.node === 'AMB' ? CFG.nodes : [LS.node];
+    const MS = nodes.map(wh => liveModel(s, wh)), LP = livePlan(s), M0 = MS[0], sel = liveSel(MS);
+    const closed = M0.el >= M0.tot - 1e-6;
+    const acts = mo.querySelector('.fct-acts');
+    acts.innerHTML = `<span class="fct-sync" id="fct-lst">${esc(liveStatus())}</span><button class="fct-btn pri" data-a="lref" ${LS.busy ? 'disabled' : ''}>⟳ Actualizar</button>`;
+    acts.querySelector('[data-a=lref]').onclick = () => liveRefresh(false, s);
+    const allP = MS.flatMap(M => M.procs.map(p => [M.wh + '|' + p.k, (nodes.length > 1 ? M.wh + ' · ' : '') + p.pr.n]));
+    body.innerHTML = `<div class="fct-prog" id="fct-lprog" style="${LS.busy ? '' : 'display:none'}"><div style="width:${LS.total ? Math.round(LS.done / LS.total * 100) : 0}%"></div></div>
+      <div class="fct-bar"><span class="fct-lb">Turno</span><select id="lv-sh">${shs.map((x, i) => `<option value="${i}" ${i === LS.pick ? 'selected' : ''}>${dLbl(x.date, x.sh)} · ${quadsOf(x.date, x.sh).join(' + ')}${i === 0 && !x.gap ? ' · en curso' : ''}</option>`).join('')}</select>
+        <span class="fct-lb">Nodo</span><div class="fct-seg" data-g="lnode">${CFG.nodes.map(n => [n, n]).concat([['AMB', 'Ambos']]).map(o => `<button data-v="${o[0]}" class="${o[0] === LS.node ? 'on' : ''}">${o[1]}</button>`).join('')}</div>
+        ${allP.length ? `<span class="fct-lb">Proceso</span><select id="lv-k">${allP.map(o => `<option value="${o[0]}" ${sel && o[0] === sel.M.wh + '|' + sel.p.k ? 'selected' : ''}>${esc(o[1])}</option>`).join('')}</select>` : ''}
+        <span class="fct-sp"></span>
+        <label class="fct-chk"><input type="checkbox" id="lv-auto" ${CFG.liveOn ? 'checked' : ''}> Revisar cada <input type="number" id="lv-min" min="10" max="120" step="5" value="${CFG.liveMin}"> min</label>
+        <label class="fct-chk">Alerta bajo <input type="number" id="lv-thr" min="50" max="100" value="${CFG.liveAlert}">%</label>
+        <label class="fct-chk" title="Aviso de Windows aunque estés en otra ventana (con una pestaña de FCLM abierta)"><input type="checkbox" id="lv-ntf" ${CFG.liveNotify ? 'checked' : ''}> 🔔 Aviso de Windows</label></div>
+      <div class="fct-help"><b>${dLbl(s.date, s.sh)}</b> · ${s.sh === 'D' ? 'Day 07:00–19:00' : 'Night 19:00–05:30'} · ${M0.qs.join(' + ')} · ${closed ? 'turno cerrado' : `${f1(M0.el)} h de ${f1(M0.tot)} h (${Math.round(M0.el / M0.tot * 100)}%)`}${LS.pick === 0 && s.gap ? ' · <b>Fuera de turno (05:30–07:00)</b>: se muestra el Night que acaba de terminar; el Day empieza a las 07:00.' : ''}</div>
+      ${LS.err && !LS.busy ? `<div class="fct-warn">⚠ ${esc(LS.err)}</div>` : ''}
+      <div id="lv-main" class="fct-main"></div>`;
+    body.querySelector('#lv-sh').onchange = e => { LS.pick = +e.target.value; renderLive(); liveRefresh(false); };
+    body.querySelectorAll('[data-g=lnode] button').forEach(b => b.onclick = () => { LS.node = b.dataset.v; renderLive(); });
+    const ks = body.querySelector('#lv-k'); if (ks) ks.onchange = e => { LS.k = e.target.value; renderLive(); };
+    body.querySelector('#lv-auto').onchange = e => { CFG.liveOn = e.target.checked; saveCfg(); updLiveProg(); };
+    body.querySelector('#lv-min').onchange = e => { CFG.liveMin = Math.max(10, Math.min(120, +e.target.value || 20)); saveCfg(); updLiveProg(); };
+    body.querySelector('#lv-thr').onchange = e => { CFG.liveAlert = Math.max(50, Math.min(100, +e.target.value || 85)); saveCfg(); checkLiveAlerts(liveShifts()[0], true); renderLive(); updFab(); };
+    body.querySelector('#lv-ntf').onchange = async e => {
+      CFG.liveNotify = e.target.checked; saveCfg();
+      if (CFG.liveNotify && typeof GM_notification !== 'function' && 'Notification' in window && Notification.permission === 'default') { try { await Notification.requestPermission(); } catch (er) { /* */ } }
+      if (CFG.liveNotify) notify('FCLM · Turno en vivo', 'Así se verán los avisos del turno.');
+    };
+    const main = body.querySelector('#lv-main'), done = () => { body.scrollTop = keep; };
+    if (!MS.some(M => M.procs.length)) {
+      main.innerHTML = `<div class="fct-empty"><div style="font-size:40px">🔴</div><h3>${LS.busy ? 'Consultando el turno en FCLM…' : 'Todavía no hay datos de este turno'}</h3><p>${LS.busy ? 'Primero el acumulado del turno y después hora por hora.' : 'Pulsa ⟳ Actualizar. Si el turno acaba de empezar, FCLM puede tardar unos minutos en mostrar actividad.'}</p></div>`;
+      return done();
+    }
+    const alerts = LS.pick === 0 && !s.gap ? LS.alerts.filter(a => a.key.startsWith('plan|') || nodes.some(n => a.key.startsWith(n + '|'))) : [];
+    const alertHtml = alerts.length ? `<div class="fct-warn"><b>🔴 ${alerts.length} alerta${alerts.length > 1 ? 's' : ''} del turno</b>${alerts.map(a => `<div>• ${esc(a.t)}</div>`).join('')}</div>` : '';
+    const kpLive = p => {
+      const v = p.cur.pct, hasP = v != null, d = hasP && p.base.pct != null ? v - p.base.pct : null;
+      return `<div class="fct-kpi" style="border-left-color:${hasP ? semColor(v) : '#0a84ff'}"><div class="fct-kn" title="${esc(p.pr.d)}">${esc(p.pr.n)}</div>
+        <div class="fct-kv" style="color:${hasP ? semColor(v) : '#f5f5f7'}">${hasP ? f1(v) + '%' : f1(p.cur.r)}</div>
+        <div class="fct-ks">${hasP ? 'de la meta' : 'rate/h (sin meta)'} · ${fInt(p.cur.v)} u · ${f1(p.cur.h)} h</div>
+        <div class="fct-ks">vs normal: <b style="color:${d == null ? '#aeaeb2' : d >= 0 ? LV.good : LV.bad}">${d == null ? '—' : fSign(d) + ' pts'}</b>${p.last && p.last.pct != null ? ` · última hora ${f1(p.last.pct)}%` : ''}</div></div>`;
+    };
+    const heads = MS.map(M => {
+      if (!M.procs.length) return `<div class="fct-sec">${M.wh}: sin actividad en este turno.</div>`;
+      const P = M.procs.filter(p => p.cur.pct != null), ok = P.filter(p => p.cur.pct >= 100).length, lo = P.length ? P.reduce((a, b) => b.cur.pct < a.cur.pct ? b : a) : null;
+      return `<div class="fct-sec" style="margin:2px 0 0">${M.wh}: ${ok} de ${P.length} procesos en meta${lo ? ` · más bajo: ${esc(lo.pr.n)} (${f1(lo.cur.pct)}%)` : ''} <span class="fct-mut">· "lo normal" = ${M.nBase} turnos ${s.sh === 'D' ? 'Day' : 'Night'} del mismo cuadrante</span></div><div class="fct-kpis">${M.procs.map(kpLive).join('')}</div>`;
+    }).join('');
+    const LR = LP ? LP.rows.filter(r => nodes.includes(r.f.wh)) : [];
+    const planHtml = LR.length ? `<div class="fct-sec" style="margin-top:2px">Plan semanal WK${LP.plan.wk} · este turno</div><div class="fct-tw"><table class="fct-tbl"><thead><tr><th>Flujo</th><th>Plan del turno</th><th>Esperado a esta hora</th><th>Real</th><th>%</th></tr></thead><tbody>${LR.map(r => `<tr><td class="fct-tn">${esc(r.f.n)}</td><td>${fInt(r.x.p)}</td><td>${fInt(r.x.pExp)}</td><td>${fInt(r.x.v)}</td><td><b style="color:${pSem(r.x.pct)}">${r.x.pct == null ? '—' : f1(r.x.pct) + '%'}</b></td></tr>`).join('')}</tbody></table></div>` : '';
+    const wins = hourWins(s);
+    const rowsH = MS.flatMap(M => M.procs.map(p => `<tr><td class="fct-tn">${nodes.length > 1 ? M.wh + ' · ' : ''}${esc(p.pr.n)}</td>${p.hrs.map(x => !x.o ? '<td class="fct-mut">—</td>'
+      : `<td title="${fInt(x.o.v)} u · ${f1(x.o.h)} h${x.w.full ? '' : ' · hora en curso'}"><b style="color:${x.pct == null ? '#f5f5f7' : semColor(x.pct)}">${x.pct == null ? f1(x.r) : f1(x.pct) + '%'}</b>${x.w.full ? '' : '*'}<div class="fct-mut">${f1(x.r)}/h</div></td>`).join('')}<td class="sep"><b style="color:${p.cur.pct == null ? '#f5f5f7' : semColor(p.cur.pct)}">${p.cur.pct == null ? f1(p.cur.r) : f1(p.cur.pct) + '%'}</b></td></tr>`)).join('');
+    const tbl = `<div class="fct-tw"><table class="fct-tbl fct-mtx"><thead><tr><th>Proceso</th>${wins.map(w => `<th>${w.lbl}</th>`).join('')}<th class="sep">Turno</th></tr></thead><tbody>${rowsH}</tbody></table></div>`;
+    const L3 = sel ? live3(sel.M, sel.p, LP) : null;
+    const others = MS.flatMap(M => M.procs.filter(p => !(sel && M === sel.M && p === sel.p)).map(p => sum3Html(M.wh + ' · ' + p.pr.n, '#64d2ff', live3(M, p, LP)))).join('');
+    main.innerHTML = `${alertHtml}${heads}${planHtml}
+      <div class="fct-grid2"><div class="fct-card"><div class="fct-sec">% de la meta por hora</div><div class="fct-cv"><canvas id="lv-c1"></canvas></div></div>
+        <div class="fct-card"><div class="fct-sec">${sel ? esc(sel.M.wh + ' · ' + sel.p.pr.n) + ': volumen y rate por hora' : 'Volumen y rate por hora'}</div><div class="fct-cv"><canvas id="lv-c2"></canvas></div></div></div>
+      ${L3 ? `<div class="fct-s3g">${sum3Html('🎯 En corto · ' + sel.M.wh + ' · ' + sel.p.pr.n, '#0a84ff', L3)}</div>` : ''}
+      <div class="fct-sec" style="margin-top:2px">Hora por hora <span class="fct-mut">(% de la meta y rate por hora · * hora en curso)</span></div>${tbl}
+      ${insButton('lv-insbox', !!LS.insOpen, 0)}
+      <div id="lv-insbox" class="fct-ins" style="${LS.insOpen ? '' : 'display:none'}"><div class="fct-insmeta">"Lo normal" sale de los turnos ${s.sh === 'D' ? 'Day' : 'Night'} del mismo cuadrante (${M0.qs.join(' / ')}) de las últimas 6 semanas que ya están descargados${M0.nBase ? ` (${M0.nBase} turnos)` : '. Todavía no hay: se llena con la sincronización o desde 🔎 Enfoque'}.</div><div class="fct-s3g">${others || '<span class="fct-mut">Sin otros procesos.</span>'}</div></div>`;
+    wireIns(main, 'lv-insbox', () => !!LS.insOpen, o => { LS.insOpen = o; });
+    const C = getChart(); if (!C) return done();
+    C.defaults.color = '#c7c7cc'; C.defaults.font.family = "-apple-system,'Segoe UI',Roboto,sans-serif";
+    const grid = { color: 'rgba(255,255,255,.06)' }, legend = { position: 'bottom', labels: { boxWidth: 10, font: { size: 10.5 } } };
+    const labels = wins.map(w => w.lbl.split('–')[0]);
+    const ds = [];
+    MS.forEach((M, mi) => M.procs.forEach((p, pi) => {
+      if (!p.hrs.some(x => x.pct != null)) return; const col = PALETTE[pi % PALETTE.length];
+      ds.push({ label: (nodes.length > 1 ? M.wh + ' · ' : '') + p.pr.n, data: p.hrs.map(x => x.pct), borderColor: col, backgroundColor: col, borderDash: mi ? [6, 4] : [], tension: .25, spanGaps: true, pointRadius: 3, borderWidth: p.k === 'rcDA' ? 3 : 2 });
+    }));
+    ds.push({ label: 'Meta 100%', data: labels.map(() => 100), borderColor: 'rgba(255,255,255,.35)', borderDash: [4, 4], borderWidth: 1, pointRadius: 0 });
+    LCH.push(new C(main.querySelector('#lv-c1'), { type: 'line', data: { labels, datasets: ds },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false }, plugins: { legend, tooltip: { callbacks: { label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : f1(c.raw) + '%') } } },
+        scales: { x: { grid }, y: { grid, ticks: { callback: v => v + '%' } } } } }));
+    if (sel) {
+      const p = sel.p;
+      LCH.push(new C(main.querySelector('#lv-c2'), { type: 'bar', data: { labels, datasets: [
+        { type: 'bar', label: 'Volumen', data: p.hrs.map(x => x.o ? x.o.v : null), backgroundColor: p.hrs.map(x => hexA(x.pct == null ? '#0a84ff' : semColor(x.pct), .7)), borderRadius: 3, yAxisID: 'y' },
+        { type: 'line', label: 'Rate por hora', data: p.hrs.map(x => x.r), borderColor: '#64d2ff', backgroundColor: '#64d2ff', pointRadius: 3, borderWidth: 2, yAxisID: 'y2', spanGaps: true }]
+        .concat(p.base.r ? [{ type: 'line', label: 'Rate normal', data: labels.map(() => p.base.r), borderColor: 'rgba(255,159,10,.85)', borderDash: [6, 4], pointRadius: 0, borderWidth: 1.5, yAxisID: 'y2' }] : []) },
+        options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false }, plugins: { legend },
+          scales: { x: { grid }, y: { grid, title: { display: true, text: 'unidades' } }, y2: { position: 'right', grid: { display: false }, title: { display: true, text: 'rate/h' } } } } }));
+    }
+    done();
+  }
+
+  /* =====================================================================
+   *  COPIAR RESUMEN PARA QUICK (texto para pegar en Quick, Slack o correo)
+   * ===================================================================== */
+  function briefTrends() {
+    const sel = selList(), mode = shiftMode(), nodes = ST.node === 'AMB' ? CFG.nodes : [ST.node];
+    if (!ST.from || !ST.to) [ST.from, ST.to] = defRange(ST.span);
+    const SER = buildSER(sel).slice(0, 8), M = METRICS[ST.metric], sfx = M.u === '%' ? '%' : M.u === 'h' ? ' h' : '';
+    if (!SER.length) return null;
+    const L = [`# FCLM Tendencias · ${nodes.join(' + ')} · vista ${{ M: 'mensual', W: 'semanal', D: 'diaria' }[ST.span]}${mode !== 'ALL' ? ' · ' + (SHIFT_OPTS.find(o => o[0] === mode) || [0, mode])[1] : ''}`, `Rango: ${ST.from} → ${ST.to} · Métrica: ${M.n} (${M.d})`, ''];
+    for (const x of SER) {
+      const pts = x.d.filter(p => p.val != null).slice(-8);
+      L.push(`## ${nm(x)}`, `Últimos periodos: ${pts.map(p => pLabel(ST.span, p.start, true) + (p.final ? '' : '*') + ' ' + M.f(p.val) + sfx).join(' · ') || 'sin datos'}`);
+      const s3 = summary3Series(x.s.wh, x.span, x.s.k, ST.from, ST.to); if (s3) s3.forEach(r => L.push(`- ${r.k}: ${r.t}`));
+      L.push('');
+    }
+    if (nodes.length > 1 && mode !== 'DN') ST.sel.forEach(k => { const x = SER.find(z => z.s.k === k); const it = x && insightsNodes(k, x.span, ST.metric, ST.from, ST.to); if (it && it[0]) L.push(`${nodes.join(' vs ')} · ${it[0].t}`); });
+    return L;
+  }
+  function briefFocus() {
+    fixFS(); const { wh, k, m } = FS, M = METRICS[m], pr = procOf(wh, k), sfx = M.u === '%' ? '%' : M.u === 'h' ? ' h' : '';
+    const PA = focusPeriod(FS.A), PB = FS.useB ? focusPeriod(FS.B) : null, v = P => aggVal(P.agg, m, wh, k), fv = x => x == null ? '—' : M.f(x) + sfx;
+    const L = [`# FCLM Enfoque · ${wh} · ${pr.n}${FS.q !== 'ALL' ? ' · ' + FS.q : ''}`, `Métrica: ${M.n} · días en que inicia el turno: ${FS.days.map(d => DAYN[d]).join(', ')}`,
+      `Periodo A ${FS.A.from} → ${FS.A.to}: ${fv(v(PA))} (${PA.agg.n} turnos${PA.miss ? `, ${PA.miss} sin descargar` : ''})`];
+    if (PB) L.push(`Periodo B ${FS.B.from} → ${FS.B.to}: ${fv(v(PB))} (${PB.agg.n} turnos${PB.miss ? `, ${PB.miss} sin descargar` : ''})`);
+    L.push('', 'Por cuadrante:');
+    PA.quads.forEach(z => { const zb = PB && PB.quads.find(y => y.q === z.q); L.push(`- ${z.q}: A ${fv(z.val)}${PB ? ` · B ${fv(zb ? zb.val : null)}` : ''}`); });
+    const L3 = focus3(PA, PB); if (L3) { L.push('', 'En corto:'); L3.forEach(r => L.push(`- ${r.k}: ${r.t}`)); }
+    return L;
+  }
+  function briefPlan() {
+    if (WPS.tab === 'hist') {
+      const H = planHistCalc(); if (!H.length) return null;
+      return [`# Plan semanal · histórico (${H.map(w => 'WK' + w.wk).join(', ')})`, ''].concat(planHistInsights(H).map(t => '- ' + t.t.trim()));
+    }
+    const key = GS.get('wpCur', null) || planList()[0], plan = key && GS.get(key); if (!plan) return null;
+    const calc = planCalc(plan), L = [`# Plan semanal WK${plan.wk} vs real (${plan.dates[0]} → ${plan.dates[plan.dates.length - 1]})`, ''];
+    calc.filter(r => r.found).forEach(r => L.push(`- ${r.f.n}: ${r.accPct == null ? 'sin real aún' : f1(r.accPct) + '% del plan a la fecha'} · real ${fInt(r.withV.length ? r.accV : null)} / plan ${fInt(r.withV.length ? sum(r.withV.map(x => x.pExp)) : null)} ${r.f.u} · plan de la semana ${fInt(r.weekP)}`));
+    const s3 = planSummary3(plan, calc); if (s3) { L.push('', 'En corto:'); s3.forEach(r => L.push(`- ${r.k}: ${r.t}`)); }
+    return L;
+  }
+  function briefLive(s0) {
+    const s = s0 || liveShifts()[LS.pick] || curShift(), nodes = LS.node === 'AMB' ? CFG.nodes : [LS.node], LP = livePlan(s);
+    const MS = nodes.map(wh => liveModel(s, wh)), M0 = MS[0];
+    if (!MS.some(M => M.procs.length)) return null;
+    const L = [`# FCLM Turno en vivo · ${dLbl(s.date, s.sh)} (${s.sh === 'D' ? 'Day 07:00–19:00' : 'Night 19:00–05:30'}) · ${M0.qs.join(' + ')}`,
+      `Avance: ${f1(Math.min(M0.el, M0.tot))} h de ${f1(M0.tot)} h${LS.ts ? ` · datos de las ${pad(new Date(LS.ts).getHours())}:${pad(new Date(LS.ts).getMinutes())}` : ''} · "normal" = promedio de los turnos del mismo cuadrante`, ''];
+    for (const M of MS) {
+      if (!M.procs.length) continue;
+      L.push(`## ${M.wh}`);
+      M.procs.forEach(p => L.push(`- ${p.pr.n}: ${p.cur.pct != null ? f1(p.cur.pct) + '% de la meta' : 'rate ' + f1(p.cur.r) + '/h'} · ${fInt(p.cur.v)} u en ${f1(p.cur.h)} h${p.base.pct != null ? ` · normal ${f1(p.base.pct)}%` : ''}${p.last && p.last.pct != null ? ` · última hora ${f1(p.last.pct)}%` : ''}`));
+      L.push('');
+    }
+    const LR = LP ? LP.rows.filter(r => nodes.includes(r.f.wh)) : [];
+    if (LR.length) { L.push('Plan semanal (esperado a esta hora):'); LR.forEach(r => L.push(`- ${r.f.n}: real ${fInt(r.x.v)} / esperado ${fInt(r.x.pExp)} ${r.f.u} (${r.x.pct == null ? '—' : f1(r.x.pct) + '%'}) · plan del turno ${fInt(r.x.p)}`)); L.push(''); }
+    if (LS.pick === 0 && LS.alerts.length) { L.push('Alertas:'); LS.alerts.forEach(a => L.push('- ' + a.t)); L.push(''); }
+    const sel = liveSel(MS); if (sel) { L.push(`En corto (${sel.M.wh} · ${sel.p.pr.n}):`); live3(sel.M, sel.p, LP).forEach(r => L.push(`- ${r.k}: ${r.t}`)); }
+    return L;
+  }
+  const BRIEF_Q = { 'fct-trends': '¿Qué procesos y turnos debo priorizar y qué acciones concretas recomiendas?', 'fct-focus': '¿Qué explica la diferencia entre periodos y cuadrantes, y qué haría para corregirla?',
+    'fct-plan': '¿Qué flujos ponen en riesgo el plan de la semana y cómo los recupero?', 'fct-live': '¿Qué debo hacer en lo que queda del turno para cerrar en meta?' };
+  function briefText(id) {
+    let L = null;
+    try { L = id === 'fct-trends' ? briefTrends() : id === 'fct-focus' ? briefFocus() : id === 'fct-plan' ? briefPlan() : id === 'fct-live' ? briefLive() : null; } catch (e) { console.error('[FCT] resumen', e); }
+    if (!L || !L.length) return null;
+    return L.concat(['', 'Reglas: Day 07:00–19:00 · Night 19:00–05:30 (cuenta en el día en que inicia) · Front = inicia dom–mié · Back = mié–sáb (el miércoles cuenta en ambos). % to Plan = rate real ÷ meta.',
+      `Pregunta para Quick: ${BRIEF_Q[id]}`, `(FCLM Tendencias v${VER} · ${new Date().toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short', hourCycle: 'h23' })})`]).join('\n');
+  }
+  function copyText(t) {
+    try { if (typeof GM_setClipboard === 'function') { GM_setClipboard(t, 'text'); return Promise.resolve(); } } catch (e) { /* */ }
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(t);
+    return new Promise((res, rej) => { const ta = document.createElement('textarea'); ta.value = t; ta.style.cssText = 'position:fixed;left:-9999px'; document.body.appendChild(ta); ta.select(); const ok = document.execCommand('copy'); ta.remove(); if (ok) res(); else rej(new Error('copy')); });
+  }
+  async function copyBrief(id) {
+    const txt = briefText(id);
+    if (!txt) return toast('No hay datos que resumir en esta vista.');
+    try { await copyText(txt); toast(`Resumen copiado (${txt.split('\n').length} líneas). Pégalo en Quick, Slack o un correo.`, 6000); }
+    catch (e) {
+      const { body } = modal('fct-copy', '💬 Resumen para Quick');
+      body.innerHTML = `<div class="fct-help">No se pudo copiar solo: selecciónalo y cópialo con Ctrl+C.</div><textarea class="fct-ta">${esc(txt)}</textarea>`;
+      body.querySelector('textarea').select();
+    }
+  }
+
+  /* =====================================================================
+   *  MODO PRESENTACIÓN: pantalla completa, una gráfica por pantalla
+   * ===================================================================== */
+  let PRES = null;
+  function secText(el) {
+    if (!el) return '';
+    const c = el.cloneNode(true);
+    c.querySelectorAll('select').forEach(sx => { const src = el.querySelector('select'); const o = src && src.options[src.selectedIndex]; sx.replaceWith(document.createTextNode(o ? o.text : '')); });
+    return c.textContent.replace(/\s+/g, ' ').trim();
+  }
+  function openPresent(id) {
+    const mo = document.getElementById(id); if (!mo) return;
+    const all = [].concat(CH, FCH, PCH, LCH).filter(c => c && c.canvas && c.__cfg && mo.contains(c.canvas) && c.canvas.offsetParent);
+    const s3 = [...mo.querySelectorAll('.fct-s3')].filter(e => e.offsetParent).map(e => e.outerHTML);
+    const kp = mo.querySelector('.fct-kpis'), view = (VIEWS.find(v => v[0] === id) || [0, 'FCLM'])[1];
+    const slides = [];
+    if ((kp && kp.children.length) || s3.length) slides.push({ t: 'Resumen', html: (kp ? kp.outerHTML : '') + (s3.length ? `<div class="fct-s3g">${s3.join('')}</div>` : '') });
+    all.forEach(c => { const card = c.canvas.closest('.fct-card'); slides.push({ t: secText(card && card.querySelector('.fct-sec')) || 'Gráfica', chart: c }); });
+    if (!slides.length) return toast('No hay gráficas para presentar en esta vista.');
+    closePresent();
+    const el = h('div', { class: 'fct-pres', id: 'fct-pres' });
+    el.innerHTML = `<div class="fct-pres-hd"><b id="pr-t"></b><span class="fct-sp"></span><span class="fct-mut">${esc(view)} · <span id="pr-n"></span></span></div>
+      <div class="fct-pres-bd" id="pr-b"></div>
+      <div class="fct-pres-ft"><button class="fct-btn" id="pr-prev">◀ Anterior</button><button class="fct-btn" id="pr-cp" title="Copia la gráfica como imagen (para Slack, correo o PowerPoint)">📷 Copiar imagen</button><button class="fct-btn" id="pr-dl">⬇ PNG</button><button class="fct-btn pri" id="pr-next">Siguiente ▶</button><button class="fct-btn danger" id="pr-x">✕ Salir (Esc)</button></div>`;
+    document.body.appendChild(el);
+    PRES = { el, slides, i: 0, chart: null, key: null, s3 };
+    PRES.key = e => {
+      if (!PRES) return;
+      const k = e.key, go = d => { e.preventDefault(); e.stopPropagation(); showSlide(PRES.i + d); };
+      if (k === 'Escape') { e.preventDefault(); e.stopPropagation(); closePresent(); }
+      else if (k === 'ArrowRight' || k === 'PageDown' || k === ' ') go(1);
+      else if (k === 'ArrowLeft' || k === 'PageUp') go(-1);
+    };
+    document.addEventListener('keydown', PRES.key, true);
+    el.querySelector('#pr-prev').onclick = () => showSlide(PRES.i - 1);
+    el.querySelector('#pr-next').onclick = () => showSlide(PRES.i + 1);
+    el.querySelector('#pr-x').onclick = closePresent;
+    el.querySelector('#pr-cp').onclick = () => presImage(true);
+    el.querySelector('#pr-dl').onclick = () => presImage(false);
+    try { if (el.requestFullscreen) el.requestFullscreen().catch(() => { /* */ }); } catch (e) { /* */ }
+    showSlide(0);
+  }
+  function showSlide(i) {
+    const P = PRES; if (!P) return;
+    P.i = Math.max(0, Math.min(P.slides.length - 1, i));
+    if (P.chart) { try { P.chart.destroy(); } catch (e) { /* */ } P.chart = null; }
+    const sl = P.slides[P.i], b = P.el.querySelector('#pr-b');
+    P.el.querySelector('#pr-t').textContent = sl.t;
+    P.el.querySelector('#pr-n').textContent = (P.i + 1) + ' / ' + P.slides.length;
+    P.el.querySelector('#pr-cp').disabled = !sl.chart; P.el.querySelector('#pr-dl').disabled = !sl.chart;
+    if (!sl.chart) { b.innerHTML = sl.html; return; }
+    b.innerHTML = `<div class="fct-pres-cv"><canvas></canvas></div>${P.s3.length ? `<div class="fct-s3g">${P.s3.slice(0, 2).join('')}</div>` : ''}`;
+    const C = getChart(), cfg = sl.chart.__cfg, o = cfg.options || {}, pl = o.plugins || {}, lg = pl.legend || {};
+    const opts = Object.assign({}, o, { responsive: true, maintainAspectRatio: false, animation: false,
+      plugins: Object.assign({}, pl, { legend: Object.assign({}, lg, { labels: Object.assign({}, lg.labels || {}, { boxWidth: 14, font: { size: 14 } }) }) }) });
+    P.chart = new C(b.querySelector('canvas'), { type: cfg.type, data: JSON.parse(JSON.stringify(cfg.data)), options: opts });
+  }
+  function presImage(copy) {
+    const P = PRES; if (!P || !P.chart) return;
+    const src = P.chart.canvas, dpr = window.devicePixelRatio || 1, top = Math.round(48 * dpr);
+    const c = document.createElement('canvas'); c.width = src.width; c.height = src.height + top;
+    const g = c.getContext('2d'); g.fillStyle = '#111114'; g.fillRect(0, 0, c.width, c.height);
+    g.fillStyle = '#f5f5f7'; g.font = `600 ${Math.round(18 * dpr)}px -apple-system,Segoe UI,sans-serif`; g.fillText(P.slides[P.i].t, Math.round(16 * dpr), Math.round(30 * dpr));
+    g.drawImage(src, 0, top);
+    const name = 'FCLM_' + P.slides[P.i].t.replace(/[^\wáéíóúñ]+/gi, '_').slice(0, 50) + '_' + iso(new Date()) + '.png';
+    c.toBlob(async bl => {
+      if (!bl) return toast('No se pudo generar la imagen.');
+      if (copy) { try { await navigator.clipboard.write([new ClipboardItem({ 'image/png': bl })]); return toast('Imagen copiada: pégala en Slack, correo o PowerPoint.'); } catch (e) { toast('No se pudo copiar; se descargó el PNG.'); } }
+      download(bl, name);
+    }, 'image/png');
+  }
+  function closePresent() {
+    if (!PRES) return;
+    if (PRES.chart) { try { PRES.chart.destroy(); } catch (e) { /* */ } }
+    document.removeEventListener('keydown', PRES.key, true);
+    try { if (document.fullscreenElement) document.exitFullscreen(); } catch (e) { /* */ }
+    PRES.el.remove(); PRES = null;
+  }
+
   const CSS = `
   .fct-fab{position:fixed;left:18px;z-index:2147483000;width:46px;height:46px;border-radius:50%;background:rgba(0,0,0,.9);color:#fff;display:flex;align-items:center;justify-content:center;font-size:20px;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.4);border:1px solid rgba(255,255,255,.15);transition:transform .15s ease;user-select:none;padding:0}
   .fct-fab:hover{transform:scale(1.1)}
@@ -1737,7 +2727,7 @@
   .fct-ov{position:fixed;inset:0;z-index:2147483001;background:rgba(0,0,0,.6);display:flex;font:12px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#f5f5f7}
   .fct-ov *{box-sizing:border-box}
   .fct-win{margin:2vh auto;width:min(1500px,97vw);height:96vh;background:#111114;border-radius:16px;border:1px solid rgba(255,255,255,.1);display:flex;flex-direction:column;overflow:hidden;position:relative}
-  #fct-glo .fct-win,#fct-set .fct-win{width:min(760px,94vw);height:auto;max-height:90vh;margin:5vh auto auto}
+  #fct-glo .fct-win,#fct-set .fct-win,#fct-aa .fct-win{width:min(760px,94vw);height:auto;max-height:90vh;margin:5vh auto auto}
   .fct-hd{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid rgba(255,255,255,.08)}
   .fct-hd>b{font-size:14px;white-space:nowrap}.fct-hd small{color:#636366;font-size:10px;font-weight:400;margin-left:4px}
   .fct-acts{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}.fct-sync{color:#8e8e93;font-size:11px;margin-right:4px}
@@ -1786,6 +2776,28 @@
   .fct-insg{margin:6px 0}.fct-insh{font-weight:600;margin-bottom:2px;font-size:12px}
   .fct-in{display:flex;gap:8px;align-items:flex-start;padding:2px 0;white-space:pre-wrap;color:#d1d1d6}.fct-in i{flex:0 0 8px;height:8px;border-radius:50%;margin-top:5px}
   .fct-ins a,.fct-warn a{color:#64d2ff}
+  .fct-nav{display:inline-flex;gap:2px;background:rgba(255,255,255,.06);border-radius:980px;padding:2px;flex-wrap:wrap}
+  .fct-nav button{background:transparent;border:none;color:#d1d1d6;padding:5px 10px;border-radius:980px;font:600 11px -apple-system,'Segoe UI',sans-serif;cursor:pointer;white-space:nowrap}
+  .fct-nav button.on{background:#0a84ff;color:#fff}.fct-nav button:hover:not(.on){background:rgba(255,255,255,.1)}
+  .fct-tools{display:flex;gap:6px}.fct-hd{flex-wrap:wrap}
+  .fct-fab.alert{background:#ff453a;animation:fctal 1.2s infinite}@keyframes fctal{50%{box-shadow:0 0 0 7px rgba(255,69,58,.35)}}
+  .fct-fabb{position:absolute;top:-6px;right:-6px;background:#fff;color:#ff453a;border-radius:980px;font:700 10px/1.5 -apple-system,'Segoe UI',sans-serif;padding:0 5px}
+  #fct-copy .fct-win{width:min(900px,94vw);height:auto;max-height:90vh;margin:5vh auto auto}
+  .fct-ta{width:100%;height:60vh;background:#1c1c1f;color:#f5f5f7;border:1px solid rgba(255,255,255,.15);border-radius:8px;padding:8px;font:12px Consolas,monospace}
+  .fct-pres{position:fixed;inset:0;z-index:2147483005;background:#0b0b0d;color:#f5f5f7;display:flex;flex-direction:column;font:14px/1.45 -apple-system,'Segoe UI',Roboto,sans-serif}
+  .fct-pres *{box-sizing:border-box}
+  .fct-pres-hd{display:flex;align-items:center;gap:12px;padding:14px 24px;border-bottom:1px solid rgba(255,255,255,.08)}.fct-pres-hd b{font-size:20px}
+  .fct-pres-bd{flex:1;padding:18px 28px;overflow:auto;display:flex;flex-direction:column;gap:14px}
+  .fct-pres-cv{position:relative;flex:1;min-height:55vh}
+  .fct-pres-ft{display:flex;gap:10px;align-items:center;justify-content:center;padding:12px;border-top:1px solid rgba(255,255,255,.08)}
+  .fct-pres .fct-kv{font-size:30px}.fct-pres .fct-kn{font-size:13px}.fct-pres .fct-ks{font-size:12px}.fct-pres .fct-s3r{font-size:15px}.fct-pres .fct-s3r b{font-size:12px}
+  .fct-pres .fct-kpis{grid-template-columns:repeat(auto-fill,minmax(240px,1fr))}.fct-pres .fct-btn{font-size:13px;padding:8px 16px}
+  .fct-s3g{display:grid;grid-template-columns:repeat(auto-fill,minmax(440px,1fr));gap:8px}
+  .fct-s3{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-left:3px solid #0a84ff;border-radius:12px;padding:8px 12px}
+  .fct-s3r{display:grid;grid-template-columns:86px 1fr;gap:8px;padding:3px 0;color:#d1d1d6}.fct-s3r b{color:#8e8e93;font-size:10px;text-transform:uppercase;letter-spacing:.4px;padding-top:2px}
+  .fct-s3r i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+  .fct-btn.pulse{animation:fctpl 1.4s infinite}@keyframes fctpl{50%{box-shadow:0 0 0 4px rgba(10,132,255,.35)}}
+  #fct-focus .fct-bar input[type=date]{width:128px}
   .fct-note{color:#8e8e93;font-size:10.5px}.fct-help{color:#aeaeb2;font-size:11px}
   .fct-mtx td.cur,.fct-mtx th.cur{outline:2px solid #0a84ff;outline-offset:-2px}.fct-mtx td.fct-fut{color:#636366;font-style:italic}.fct-mtx .fct-mut{font-size:10px}
   .fct-mut{color:#636366}
@@ -1799,13 +2811,13 @@
   function boot() {
     if (document.getElementById('fct2-t')) return;
     const st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
-    const bt = h('button', { id: 'fct2-t', class: 'fct-fab', title: 'FCLM Tendencias', style: 'bottom:18px' }, '📈<span class="dot"></span>');
-    const bp = h('button', { id: 'fct2-p', class: 'fct-fab', title: 'Plan semanal vs real', style: 'bottom:72px' }, '📋');
-    bt.onclick = openTrends; bp.onclick = openPlan;
-    document.body.appendChild(bt); document.body.appendChild(bp);
+    const bt = h('button', { id: 'fct2-t', class: 'fct-fab', title: 'FCLM: Tendencias · Enfoque · Plan semanal · En vivo · Rate por AA', style: 'bottom:18px' }, '📈<span class="dot"></span><span class="fct-fabb" style="display:none"></span>');
+    bt.onclick = () => switchView(LS.alerts.length ? 'fct-live' : GS.get('lastView', 'fct-trends'));
+    document.body.appendChild(bt);
+    setTimeout(liveTick, 15000); setInterval(liveTick, 60e3);
     onSync(end => {
       bt.classList.toggle('busy', SYNC.running);
-      bt.title = SYNC.running ? `Sincronizando ${SYNC.done}/${SYNC.total}` : 'FCLM Tendencias';
+      if (SYNC.running) bt.title = `Sincronizando ${SYNC.done}/${SYNC.total}`; else updFab();
       if (end && SYNC.total) toast(`Sincronización terminada: ${SYNC.done - SYNC.err} periodos OK${SYNC.err ? ', ' + SYNC.err + ' con error (se reintentan en la próxima)' : ''}.`);
       if (end && SYNC.errors.length) console.warn('[FCT] errores', SYNC.errors);
     });
@@ -1813,6 +2825,6 @@
     setTimeout(tick, 8000); setInterval(tick, 30 * 60e3);
   }
   // exposición mínima para pruebas desde la consola
-  W.__FCT2__ = { VER, parsePPR, parseCSV, parseFRTotal, planFromPdfPages, planFromAoa, pdfPages, planCalc, planInsights, insightsFor, series, sync, runShiftJob, flowActual, loadPlanFile, FLOWS, NODES, insightsShift, quadStats, quadOf, shiftWin, planHistCalc, planHistInsights, planHistRows, rankingDH, insightsNodes, selList, invalidate, planJobs, _ui: { renderTrends, renderPlan, renderPlanHist, ST, WPS } };
+  W.__FCT2__ = { VER, parsePPR, parseCSV, parseFRTotal, planFromPdfPages, planFromAoa, pdfPages, planCalc, planInsights, insightsFor, series, sync, runShiftJob, flowActual, loadPlanFile, FLOWS, NODES, insightsShift, quadStats, quadOf, shiftWin, planHistCalc, planHistInsights, planHistRows, rankingDH, insightsNodes, selList, aaAgg, aaWeekData, exportAAReport, openAAReport, weekShiftWins, aggSnaps, aggVal, explain3, summary3Series, planSummary3, mergePPR, pprShiftSplit, focusPeriod, focus3, focusDetail, focusJobs, rangeJobs, periodsInRange, frFromCSV, quadsOf, inQuad, FS, renderFocus, invalidate, curShift, liveShifts, hourWins, liveModel, live3, liveAlerts, livePlan, liveRefresh, checkLiveAlerts, renderLive, openLive, briefText, briefTrends, briefFocus, briefPlan, briefLive, copyBrief, openPresent, closePresent, switchView, LS, updFab, invalidate, planJobs, _ui: { renderTrends, renderPlan, renderPlanHist, ST, WPS } };
   if (document.body) boot(); else window.addEventListener('DOMContentLoaded', boot);
 })();
