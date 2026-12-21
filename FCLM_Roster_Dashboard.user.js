@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FCLM Roster Dashboard (Turnos N/D)
 // @namespace    https://fclm-portal.amazon.com/
-// @version      1.12.0
+// @version      1.13.0
 // @description  Panel flotante con el roster por turno (NA/NB/NJ/NR/NX/N5 y DA/DB/DJ/DR/DX/D5): foto, login, nombre, manager y check-in. HC de Operaciones (Inbound/Outbound) separado de Support, filtro multi-manager, resumen por manager, AA nuevos, copiar logins y CSV.
 // @author       datonat
 // @match        https://fclm-portal.amazon.com/*
@@ -18,6 +18,7 @@
 // @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Roster_Dashboard.user.js
 // @noframes
 // ==/UserScript==
+// CHANGELOG v1.13.0: Modo Zone RA: copiar un login ya no lo marca como usado; la selección, el área y las ✓ solo funcionan en Modo Zone RA. Shift+clic selecciona un rango de AA de una sola vez.
 // CHANGELOG v1.12.0: Interfaz simplificada: vistas rápidas (Faltas, Disponibles, TE, Nuevos), 4 indicadores fijos y alertas solo cuando hay; calendario oficial incluido para todos; TE desde Excel; menú Copiar único; botón ❓ Ayuda; tolerancia 10 min.
 // CHANGELOG v1.11.0: TE por día (cargar logins para mañana u otra fecha), botón para copiar Badges, detección de descanso ponderada por HC de la letra y etiqueta NH (New Hire, 0–2 días).
 // CHANGELOG v1.10.2: Botones en la parte inferior para quitar todas las palomitas ✓ del turno (o solo las de la lista visible).
@@ -38,7 +39,7 @@
   if (window.top !== window.self) return;
 
   /* ============================== CONFIG ============================== */
-  const VERSION = '1.12.0';
+  const VERSION = '1.13.0';
   const WH = (new URLSearchParams(location.search).get('warehouseId') || 'TLC1').toUpperCase();
   const DEFAULT_LETTERS = ['A', 'B', 'J', 'R', 'X', '5'];   // NA NB NJ NR NX N5 / DA DB DJ DR DX D5
   const ROSTER_TTL_H = 12;                                   // el roster se descarga 1 vez cada 12 h
@@ -445,7 +446,8 @@
   /* ---------- Marcas "ya usado" (Zone RA), por turno: tipo + fecha de inicio ---------- */
   const usedKey = () => `${S.type}_${iso(S.date)}`;
   function refreshUsed() { D.used = (store.get('used_' + WH, {})[usedKey()]) || {}; refreshTE(); }
-  const isUsed = id => !!(D.used && D.used[id]);
+  const isUsedRaw = id => !!(D.used && D.used[id]);
+  const isUsed = id => !!S.selMode && isUsedRaw(id);          // las ✓ solo se ven y cuentan en Modo Zone RA
   // Valor guardado: { t: timestamp, a: área Zone RA } (versiones anteriores guardaban solo el número)
   const usedInfo = id => { const v = D.used && D.used[id]; if (!v) return null; return typeof v === 'number' ? { t: v, a: '' } : { t: v.t || 0, a: v.a || '' }; };
   function knownAreas() {
@@ -750,7 +752,7 @@
     const avail = list.filter(x => x.e.login && !isUsed(x.e.id)).length;
     bar.innerHTML = `
       <span class="cnt">☑ <b>${S.sel.size}</b> seleccionados</span>
-      <span class="muted">· ✓ ${used} usados · ${avail} disponibles</span>
+      <span class="muted">· ✓ ${used} usados · ${avail} disponibles · <b>Shift+clic</b> = rango</span>
       <label class="areaL" title="Nombre del área o estación en Zone RA (ej. Estiba, CtC). Se guarda en la ✓ de cada AA que copies">📍 Área
         <input id="areaI" list="areaDL" value="${esc(S.area)}" placeholder="ej. Estiba" autocomplete="off" spellcheck="false">
         <datalist id="areaDL">${knownAreas().map(a => `<option value="${esc(a)}">`).join('')}</datalist></label>
@@ -826,7 +828,7 @@
         ST[x.st].label, x.noIn ? 'FALTA IN' : x.firstIn ? dt(x.firstIn) : '', x.last ? dt(x.last.t) : '', x.last ? x.last.type : '',
         x.late == null ? '' : x.late, x.isLate ? 'Si' : (x.noIn ? 'Falta In' : 'No'), x.ps.length,
         x.ps.map(p => `${p.type} ${hm(p.t)}`).join(' | '), x.other ? 'Otro turno' : 'Roster',
-        x.e.start || '', x.tenure == null ? '' : x.tenure, x.isNew ? 'Si' : 'No', deptLabel(x.e), x.e.dept || '', isUsed(x.e.id) ? 'Si' : 'No', (usedInfo(x.e.id) || {}).a || '',
+        x.e.start || '', x.tenure == null ? '' : x.tenure, x.isNew ? 'Si' : 'No', deptLabel(x.e), x.e.dept || '', isUsedRaw(x.e.id) ? 'Si' : 'No', (usedInfo(x.e.id) || {}).a || '',
         x.sched === false ? 'No' : 'Si', x.te ? 'Si' : 'No', x.teConf ? (x.teNoShow ? 'No show' : 'Si') : '', x.isNH ? 'Si' : 'No', x.e.badge || '',
       ].map(q).join(','));
     }
@@ -929,7 +931,7 @@
     ['1 · Elige turno y área', `Arriba eliges <b>☀ Día / ☾ Noche</b> y la fecha (<b>⏱ Auto</b> pone el turno actual), y el departamento: <b>Operaciones</b> = Inbound + Outbound.<br>Los botones <b>NA, NB…</b> prenden o apagan letras. Las que <b>descansan hoy</b> se ven punteadas 🛌: no cuentan como faltas.`],
     ['2 · Vistas rápidas e indicadores', `Con un clic: <b>👥 Todos · ❌ Faltas · ✅ Disponibles · ⏱ TE · 🆕 Nuevos</b>.<br>A la derecha: <b>HC programado, Presentes, Faltas y % de asistencia</b>. Las <b>alertas</b> en color (Tarde, Falta In, No show TE…) solo aparecen cuando hay alguna; un clic las filtra.`],
     ['3 · Busca a quien sea', `Escribe <b>nombre, login o badge</b> y Enter. Para varios: <b>pega una columna de Excel</b> o <b>arrastra un .xlsx / .csv</b> al buscador (o 📂). Verás solo esos AA y cuáles no se encontraron.<br><b>👤 Managers</b> filtra por uno o varios managers. La barra de <b>Filtros</b> muestra lo activo y <b>↺ Restablecer</b> lo limpia.`],
-    ['4 · Arma tu plan en Zone RA', `Activa <b>☑ Seleccionar</b>, da clic en las tarjetas (o <b>☑ Visibles</b>), escribe el <b>📍 Área</b> y da <b>Copiar</b>. Pega en Zone RA.<br>Cada AA queda con <b>✓ Área</b> para no repetirlo. Abajo: <b>✓ Quitar todas</b> o <b>Quitar visibles</b>. <b>📋 CSV del plan</b> exporta quién fue a dónde.`],
+    ['4 · Arma tu plan en Zone RA', `Activa <b>📍 Modo Zone RA</b>, da clic en las tarjetas (<b>Shift+clic</b> para un rango, o <b>☑ Visibles</b>), escribe el <b>📍 Área</b> y da <b>Copiar</b>. Pega en Zone RA.<br>Cada AA queda con <b>✓ Área</b> para no repetirlo (fuera del modo, copiar un login no lo marca). Abajo: <b>✓ Quitar todas</b> o <b>Quitar visibles</b>. <b>📋 CSV del plan</b> exporta quién fue a dónde.`],
     ['5 · Tiempo extra, calendario y reportes', `<b>📋 TE confirmado</b>: pega o carga en Excel los logins que aceptaron TE, para hoy o <b>mañana</b>; verás <b>No show TE</b>.<br><b>📅 Calendario</b>: qué días trabaja cada letra (viene el oficial).<br><b>⧉ Copiar ▾</b> logins o badges · <b>⇩ CSV</b> la lista · <b>⚙ Más</b>: orden, agrupar (por manager, estado…) y tolerancia.`],
   ];
   function openHelp(i) { D.helpI = i || 0; renderHelp(); $('#helpM').classList.remove('hide'); store.set('helpSeen', 1); }
@@ -1307,6 +1309,7 @@
   .mopt.on{background:#1a2440}
   .mopt .mn{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .mopt .mc{font-size:11px;color:#94a3b8;font-variant-numeric:tabular-nums}
+  .selbar .muted b{color:#ffcf87}
   .sbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#1a2440;border:1px solid #ff9900;border-radius:10px;padding:7px 10px;margin-bottom:10px;font-size:12px;color:#e2e8f0}
   .sbar .ib{margin-left:auto}
   .nbar{border-color:#155e75}
@@ -1374,7 +1377,7 @@
           <div class="sp"></div>
           <button class="ib" data-act="help" title="¿Cómo se usa? (recorrido de 5 pasos)">❓</button>
           <button class="ib" data-act="refresh" title="Actualizar checadas ahora">⟳ Actualizar</button>
-          <button class="ib" data-act="selMode" id="selB" title="Seleccionar varios AA para copiar sus logins (Zone RA)">☑ Seleccionar</button>
+          <button class="ib" data-act="selMode" id="selB" title="Modo Zone RA: selecciona AA (clic, Shift+clic para un rango), ponles área, copia sus logins y quedan marcados ✓">📍 Modo Zone RA</button>
           <div class="msel" id="cpBox">
             <button class="ib" data-act="cpToggle" title="Copiar logins o badges de la lista que estás viendo">⧉ Copiar ▾</button>
             <div class="mpop cpop hide" id="cpPop">
@@ -1591,7 +1594,8 @@
       ev.preventDefault();
       if (d.copy && d.kind) { copyText(d.copy, `${d.kind === 'badge' ? 'Badge' : 'Employee ID'} copiado: ${d.copy}`); return; }
       if (d.copy) {
-        const ar = S.selMode ? S.area : '';
+        if (!S.selMode) { copyText(d.copy, 'Login copiado: ' + d.copy); return; }
+        const ar = S.area;
         copyText(d.copy, `Login copiado y marcado ✓${ar ? ' → ' + ar : ''}: ${d.copy}`);
         if (d.id) { setUsed([d.id], true, ar); S.sel.delete(d.id); render(); }
       }
@@ -1623,10 +1627,27 @@
     }
     if (d.pick) {
       if (ev.target.closest('a')) return;                   // el nombre sigue abriendo Time Details
+      const L = D.lastList || [];
+      if (ev.shiftKey && D.lastPick && D.lastPick !== d.pick) {      // Shift+clic: selecciona todo el rango
+        const ids = L.map(x => x.e.id), a = ids.indexOf(D.lastPick), b = ids.indexOf(d.pick);
+        if (a >= 0 && b >= 0) {
+          const on = !S.sel.has(d.pick) || S.sel.has(D.lastPick);
+          let n = 0;
+          for (const x of L.slice(Math.min(a, b), Math.max(a, b) + 1)) {
+            if (!x.e.login || isUsed(x.e.id)) continue;
+            if (on) S.sel.add(x.e.id); else S.sel.delete(x.e.id); n++;
+          }
+          root.querySelectorAll('[data-pick]').forEach(el => el.classList.toggle('sel', S.sel.has(el.dataset.pick)));
+          D.lastPick = d.pick; renderSelBar(L);
+          toast(`${n} AA ${on ? 'seleccionados' : 'quitados'} de una vez`);
+          return;
+        }
+      }
       if (isUsed(d.pick)) { toast('Ya usado en este turno · clic en ✓ para quitar la marca'); return; }
       if (S.sel.has(d.pick)) S.sel.delete(d.pick); else S.sel.add(d.pick);
       t.classList.toggle('sel', S.sel.has(d.pick));          // solo actualiza esa tarjeta/fila (rápido)
-      renderSelBar(D.lastList || []);
+      D.lastPick = d.pick;
+      renderSelBar(L);
       return;
     }
     if (S.q && (d.kpi || d.letter || d.dept || d.type || d.preset || d.view === 'mgr')) clearSearch(true);
@@ -1717,7 +1738,11 @@
       case 'freset': ['letters', 'dept', 'mgrs', 'status', 'q', 'hideUsed', 'others'].forEach(clearFilter); save(); render(); toast('Filtros restablecidos'); break;
       case 'gcol': (D.groupKeys || []).forEach(k => S.collapsed.add(gid(k))); render(); break;
       case 'gexp': (D.groupKeys || []).forEach(k => S.collapsed.delete(gid(k))); render(); break;
-      case 'selMode': S.selMode = !S.selMode; if (!S.selMode) S.sel.clear(); render(); toast(S.selMode ? 'Modo Seleccionar: clic en las tarjetas' : 'Modo Seleccionar apagado'); break;
+      case 'selMode':
+        S.selMode = !S.selMode; D.lastPick = null;
+        if (!S.selMode) { S.sel.clear(); if (S.status === 'used') S.status = 'all'; }
+        render(); toast(S.selMode ? 'Modo Zone RA: clic para seleccionar · Shift+clic para un rango' : 'Modo Zone RA apagado · copiar un login ya no lo marca');
+        break;
       case 'selCopy': copySelected(); break;
       case 'selClear': S.sel.clear(); root.querySelectorAll('[data-pick].sel').forEach(el => el.classList.remove('sel')); renderSelBar(D.lastList || []); break;
       case 'pickVis': pickVisible(); root.querySelectorAll('[data-pick]').forEach(el => el.classList.toggle('sel', S.sel.has(el.dataset.pick))); renderSelBar(D.lastList || []); break;
@@ -1921,6 +1946,7 @@
     : `<span class="copy bdg" data-copy="${esc(e.id)}" data-kind="id" title="Sin badge en roster · clic para copiar el Employee ID">ID ${esc(e.id)}</span>`;
 
   const usedBadge = e => {
+    if (!S.selMode) return '';
     const u = usedInfo(e.id); if (!u) return '';
     return `<span class="usedb${u.a ? ' area' : ''}" data-unuse="${esc(e.id)}" title="${u.a ? 'Asignado a ' + esc(u.a) : 'Ya usado'}${u.t ? ' · ' + hm(new Date(u.t)) : ''} · clic para quitar la marca">✓${u.a ? ' ' + esc(u.a) : ''}</span>`;
   };
@@ -1992,7 +2018,7 @@
     if (S.mgrs.length) P.push(['mgrs', S.mgrs.length === 1 ? `Manager: ${fmtName(S.mgrs[0])}` : `${S.mgrs.length} managers`]);
     if (S.status !== 'all') P.push(['status', `Estado: ${ST_LABEL[S.status] || S.status}`]);
     if (S.q) P.push(['q', S.qFile ? `Archivo: ${S.qFile.name}` : `Búsqueda: “${shortTxt(S.q, 40)}”`]);
-    if (S.hideUsed) P.push(['hideUsed', 'Ocultando ✓ usados']);
+    if (S.selMode && S.hideUsed) P.push(['hideUsed', 'Ocultando ✓ usados']);
     if (S.others) P.push(['others', '+ Otros turnos que checaron']);
     return P;
   }
@@ -2026,7 +2052,7 @@
       <div class="ph"><span class="ini">${esc(initials(e.name))}</span><img loading="lazy" src="${PHOTO(e.id)}" alt=""></div>
       <div class="inf">
         <a class="nm" href="${tdLink(e.id)}" target="_blank" title="Abrir Time Details">${esc(fmtName(e.name))}</a>
-        <div class="sub"><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="Clic: copiar login y marcar ✓">${esc(e.login || '—')}</span>${usedBadge(e)} · ${badgeHTML(e)}</div>
+        <div class="sub"><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="${S.selMode ? 'Clic: copiar login y marcar ✓' : 'Clic: copiar login'}">${esc(e.login || '—')}</span>${usedBadge(e)} · ${badgeHTML(e)}</div>
         <div class="sub" title="Manager">👤 ${esc(fmtName(e.mgr) || '—')}</div>
         <div class="tags"><span class="tag code">${esc(e.shift || '—')}</span>${teTag(x)}${deptTag(e)}${newTag(x)}${e.type ? `<span class="tag">${esc(e.type)}</span>` : ''}${x.other ? '<span class="tag violet">Otro turno</span>' : ''}</div>
       </div>
@@ -2046,7 +2072,7 @@
       ${S.selMode ? '<td><div class="cbx">✓</div></td>' : ''}
       <td><div class="ph sm"><span class="ini">${esc(initials(e.name))}</span><img loading="lazy" src="${PHOTO(e.id)}" alt=""></div></td>
       <td><a class="nm" target="_blank" href="${tdLink(e.id)}">${esc(fmtName(e.name))}</a></td>
-      <td><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="Clic: copiar login y marcar ✓">${esc(e.login || '—')}</span>${usedBadge(e)}</td>
+      <td><span class="copy" data-copy="${esc(e.login)}" data-id="${esc(e.id)}" title="${S.selMode ? 'Clic: copiar login y marcar ✓' : 'Clic: copiar login'}">${esc(e.login || '—')}</span>${usedBadge(e)}</td>
       <td>${badgeHTML(e)}</td>
       <td>${esc(fmtName(e.mgr))}</td>
       <td><span class="tag code">${esc(e.shift)}</span> ${teTag(x)} ${deptTag(e)} ${newTag(x)}${x.other ? ' <span class="tag violet">Otro</span>' : ''}</td>
@@ -2119,7 +2145,7 @@
     $('#subT').textContent = `${s.label} · inicio ${ymd(S.date)}${S.manual ? ' (manual)' : ''} · ${S.q ? 'Búsqueda' : deptName()}${S.mgrs.length && !S.q ? ` · ${S.mgrs.length} manager${S.mgrs.length === 1 ? '' : 's'}` : ''} · mostrando ${list.length} de ${base.length} · checadas ${D.att ? hm(new Date(D.att.ts)) : '—'}`;
     {
       const nAll = Object.keys(D.used || {}).length, nVis = S.view === 'mgr' ? 0 : (D.lastList || []).filter(x => isUsed(x.e.id)).length;
-      $('#usedFtr').innerHTML = nAll ? `${nVis && nVis < nAll ? `<button class="ib sm uclr" data-act="usedVisClear" title="Quita la ✓ solo a los AA que se ven ahora en la lista (filtro, grupo o búsqueda actual)">✓ Quitar visibles (${nVis})</button> ` : ''}<button class="ib sm uclr" data-act="usedReset" title="Quita todas las palomitas ✓ de este turno">✓ Quitar todas (${nAll})</button>` : '';
+      $('#usedFtr').innerHTML = S.selMode && nAll ? `${nVis && nVis < nAll ? `<button class="ib sm uclr" data-act="usedVisClear" title="Quita la ✓ solo a los AA que se ven ahora en la lista (filtro, grupo o búsqueda actual)">✓ Quitar visibles (${nVis})</button> ` : ''}<button class="ib sm uclr" data-act="usedReset" title="Quita todas las palomitas ✓ de este turno">✓ Quitar todas (${nAll})</button>` : '';
     }
     $('#rosterInfo').textContent = `Roster: ${D.roster.length} AA · cargado ${D.rosterTs ? fmtTs(D.rosterTs) : '—'}`;
     $('#winInfo').textContent = D.att ? `Ventana checadas: ${dt(new Date(D.att.from))} → ${dt(new Date(D.att.to))}` : '';
