@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         FCLM TOT - Tiempo muerto por AA (TLC1) + Batch ToT
 // @namespace    datona44
-// @version      0.5.0
-// @description  Reporte Time On Task: AA con tiempo muerto ordenados de mayor a menor, TOT real leído de cada Card Time, detección de transfers (TLC1→QYY7) y posibles transfers faltantes, y panel flotante (arrastrable, minimizable) con la Card Time del AA donde corre el Batch ToT.
+// @version      0.7.0
+// @description  Reporte Time On Task: AA con tiempo muerto en el orden que elijas (mayor TM, columna de la tabla, original o por manager) con filtro por manager y avance, TOT real leído de cada Card Time, detección de transfers (TLC1→QYY7) y posibles transfers faltantes, y panel flotante (arrastrable, minimizable) con la Card Time del AA donde corre el Batch ToT.
 // @author       Daniel Villavicencio (datonat)
 // @match        https://fclm-portal.amazon.com/reports/timeOnTask*
 // @homepageURL  https://github.com/datona44/Tamper-Monkis
@@ -15,7 +15,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.5.0';
+  const VERSION = '0.7.0';
   const REPO = 'https://github.com/datona44/Tamper-Monkis';
   const STORE = 'fclmTotPanel_v1';
   const SCAN_CONCURRENCY = 4;
@@ -62,6 +62,7 @@
   .ftt-b-rev{background:#eceff1;color:#455a64}
   .ftt-b-edit{background:#e3f2fd;color:#1565c0}
   .ftt-b-ok{background:#e8f5e9;color:#2e7d32}
+  .ftt-b-skip{background:#fffde7;color:#8d6e00;border:1px dashed #fbc02d}
   .ftt-b-tr{background:#f3e5f5;color:#6a1b9a}
   .ftt-b-miss{background:#ffebee;color:#c62828;border:1px solid #ef9a9a}
   .ftt-info{display:flex;flex-direction:column;gap:3px}
@@ -71,6 +72,10 @@
   .ftt-est{font-weight:400;color:#999;font-size:10px;margin-left:2px}
   .ftt-edit-btn{background:#232f3e;color:#fff;border:none;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px}
   .ftt-edit-btn:hover{background:#37475a}
+  .ftt-th-sort{cursor:pointer;user-select:none}
+  .ftt-th-sort:hover{text-decoration:underline}
+  .ftt-sort-ind{color:#ff9900;margin-left:4px;font-size:10px}
+  .ftt-chip-k b{color:#00695c}
   tr.ftt-current td{background:#fff8e1 !important;box-shadow:inset 3px 0 0 #ff9900}
   .ftt-panel{position:fixed;z-index:99999;background:#fff;border:1px solid #555;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.35);display:flex;flex-direction:column;overflow:hidden;resize:both;min-width:380px;min-height:44px;font-family:"Amazon Ember",Arial,sans-serif}
   .ftt-panel.ftt-min-state{resize:none;height:auto !important}
@@ -97,6 +102,9 @@
   let ui = {};
   let panel = null, frame = null, live = null, pollTimer = null, current = null, minimized = false;
   let scan = { queue: [], active: 0, done: 0, total: 0 };
+  // Orden / filtro: 'tm' = mayor TM, 'col' = columna clicada, 'orig' = orden original del reporte, 'mgr' = manager → mayor TM
+  let sortMode = 'tm', sortCol = -1, sortDir = 1, mgrFilter = '', mgrCol = -1, origCount = 0;
+  const STATUS_ORDER = { pendiente: 0, revisado: 1, editado: 2, resuelto: 3 };
 
   // ---- Lectura de la Card Time (fetch en segundo plano) -------------------
   function reportYear(url) {
@@ -223,6 +231,7 @@
     if (!row) return;
     const c = frame ? readCard(frame.contentWindow) : null;
     row.touched = true;
+    row.skipped = false;
     if (c && c.submitted > 0) {
       row.minutes = c.totMin;
       row.fromCard = true;
@@ -233,6 +242,17 @@
     row.tr.classList.remove('ftt-current');
     row.scanState = null;
     enqueueScan([row], true);          // re-lee su Card para actualizar TOT y transfers
+  }
+
+  // Saltar: deja al AA como pendiente (se retoma al final). Si sí envió cambios en la Card, cuenta como editado.
+  function skipRow(row) {
+    if (!row) return;
+    const c = frame ? readCard(frame.contentWindow) : null;
+    if (c && c.submitted > 0) { finalize(row); return; }
+    row.skipped = true;
+    row.tr.classList.remove('ftt-current');
+    row.scanState = null;
+    enqueueScan([row], true);
   }
 
   // ---- Tabla ---------------------------------------------------------------
@@ -246,10 +266,38 @@
   function hasTransfer(r) { return !!(r.card && r.card.transfers.length); }
   function isMissing(r) { return !!(r.card && r.card.missing && r.minutes > 0); }
 
+  function parseVal(t) {
+    t = String(t || '').replace(/\s+/g, ' ').trim();
+    const n = t.replace(',', '.');
+    return /^-?\d+(\.\d+)?$/.test(n) ? parseFloat(n) : t.toLowerCase();
+  }
+  function cellVal(r, i) {
+    if (i === origCount) return r.minutes;
+    if (i === origCount + 1) return STATUS_ORDER[r.status] + (isSkipped(r) ? 0.5 : 0);
+    if (i === origCount + 2) return isMissing(r) ? 0 : hasTransfer(r) ? 1 : 2;
+    return r.vals[i] === undefined ? '' : r.vals[i];
+  }
+  function cmp(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') return a - b;
+    return String(a).localeCompare(String(b), 'es', { numeric: true });
+  }
+  function sorter() {
+    switch (sortMode) {
+      case 'orig': return (a, b) => a.idx - b.idx;
+      case 'mgr': return (a, b) => cmp(a.mgr.toLowerCase(), b.mgr.toLowerCase()) || b.minutes - a.minutes || a.idx - b.idx;
+      case 'col': return (a, b) => sortDir * cmp(cellVal(a, sortCol), cellVal(b, sortCol)) || a.idx - b.idx;
+      default: return (a, b) => {
+        const ra = a.status === 'resuelto' ? 1 : 0, rb = b.status === 'resuelto' ? 1 : 0;
+        return ra - rb || b.minutes - a.minutes || a.idx - b.idx;
+      };
+    }
+  }
+
   function visibleRows() {
     const q = query.trim().toLowerCase();
     return rows.filter((r) => {
-      if (q && !(r.empId.includes(q) || r.name.toLowerCase().includes(q))) return false;
+      if (mgrFilter && r.mgr !== mgrFilter) return false;
+      if (q && !(r.empId.includes(q) || r.name.toLowerCase().includes(q) || r.mgr.toLowerCase().includes(q))) return false;
       switch (viewMode) {
         case 'all': return true;
         case 'pend': return r.minutes > 0 && (r.status === 'pendiente' || r.status === 'revisado');
@@ -257,10 +305,25 @@
         case 'miss': return isMissing(r);
         default: return r.minutes > 0 || r.touched || isMissing(r);
       }
-    }).sort((a, b) => {
-      const ra = a.status === 'resuelto' ? 1 : 0, rb = b.status === 'resuelto' ? 1 : 0;
-      return ra - rb || b.minutes - a.minutes;
-    });
+    }).sort(sorter());
+  }
+
+  function isSkipped(r) { return !!r.skipped && !r.touched; }
+  // Siguiente en el orden actual: primero los no saltados; los saltados se retoman al final
+  function pickNext(list, idx, prev) {
+    const ordered = idx >= 0 ? list.slice(idx + 1).concat(list.slice(0, idx)) : list;
+    const cand = ordered.filter((r) => r !== prev && isPendingWork(r));
+    return cand.find((r) => !isSkipped(r)) || cand[0] || null;
+  }
+  function isPendingWork(r) { return r.minutes > 0 && !!r.url && (r.status === 'pendiente' || isMissing(r)) && !r.touched; }
+
+  function savePrefs() { savePS({ sortMode, sortCol, sortDir }); }
+  function syncSortSel() {
+    if (!ui.sortSel) return;
+    const name = ui.colNames && ui.colNames[sortCol];
+    ui.colOpt.hidden = !name;
+    ui.colOpt.textContent = name ? `Orden: ${name} ${sortDir > 0 ? '\u25b2' : '\u25bc'}` : '';
+    ui.sortSel.value = sortMode;
   }
 
   function infoHtml(r) {
@@ -291,12 +354,13 @@
     rows.forEach((r) => {
       r.cMin.innerHTML = `<span class="ftt-min${r.minutes <= 0 ? ' ftt-min-ok' : ''}">${fmtMin(r.minutes)}</span>` +
         (r.fromCard ? '' : '<span class="ftt-est" title="Estimado del reporte (Total − Time On Task). Se reemplaza al leer la Card.">≈</span>');
-      const b = STATUS[r.status];
+      const b = (isSkipped(r) && r.status === 'pendiente') ? { label: 'Saltado', cls: 'ftt-b-skip' } : STATUS[r.status];
       r.cStatus.innerHTML = `<span class="ftt-badge ${b.cls}">${b.label}</span>`;
       r.cInfo.innerHTML = infoHtml(r);
       r.tr.style.display = 'none';
     });
-    visibleRows().forEach((r) => { r.tr.style.display = ''; tbody.appendChild(r.tr); });
+    const vis = visibleRows();
+    vis.forEach((r) => { r.tr.style.display = ''; tbody.appendChild(r.tr); });
 
     const withTm = rows.filter((r) => r.minutes > 0);
     ui.cAA.innerHTML = `AA con TM: <b>${withTm.length}</b> / ${rows.length}`;
@@ -305,6 +369,24 @@
     ui.cOk.innerHTML = `Editados: <b>${rows.filter((r) => r.status === 'editado' || (r.touched && r.status === 'resuelto')).length}</b>`;
     ui.cTr.innerHTML = `Transfers: <b>${rows.filter(hasTransfer).length}</b>`;
     ui.cMiss.innerHTML = `⚠ Faltantes: <b>${rows.filter(isMissing).length}</b>`;
+    // Avance de la lista actual (respeta filtro de manager, búsqueda y vista)
+    const work = vis.filter((r) => r.minutes > 0 || r.touched);
+    const filtered = !!(mgrFilter || query.trim() || viewMode !== 'tm');
+    ui.cProg.innerHTML = `Avance${filtered ? ' (filtro)' : ''}: <b>${work.filter((r) => r.touched).length}/${work.length}</b>` +
+      (work.some(isSkipped) ? ` · ${work.filter(isSkipped).length} saltado(s)` : '');
+    // Indicador de orden en el encabezado
+    (ui.ths || []).forEach((th) => { const ind = th && th.querySelector('.ftt-sort-ind'); if (ind) ind.remove(); });
+    if (sortMode === 'col' && ui.ths && ui.ths[sortCol]) {
+      const ind = document.createElement('span'); ind.className = 'ftt-sort-ind'; ind.textContent = sortDir > 0 ? '\u25b2' : '\u25bc';
+      ui.ths[sortCol].appendChild(ind);
+    }
+    syncSortSel();
+    // Conteos por manager en el selector
+    if (ui.mgrOpts) Object.entries(ui.mgrOpts).forEach(([m, o]) => {
+      const l = rows.filter((r) => r.mgr === m), t = l.filter((r) => r.minutes > 0);
+      const txt = `${m} \u00b7 ${t.length} AA \u00b7 ${fmtMin(t.reduce((a, r) => a + r.minutes, 0))} \u00b7 ${l.filter((r) => r.touched).length} rev.`;
+      if (o.textContent !== txt) o.textContent = txt;
+    });
     const pending = scan.queue.length + scan.active;
     ui.cScan.style.display = pending ? '' : 'none';
     ui.cScan.textContent = `Leyendo Cards ${scan.done}/${scan.total}…`;
@@ -369,11 +451,12 @@
     live = document.createElement('span'); live.className = 'ftt-p-live';
     const mk = (txt, tip, fn, cls) => { const b = document.createElement('button'); b.className = 'ftt-p-btn' + (cls ? ' ' + cls : ''); b.textContent = txt; b.title = tip; b.onclick = fn; return b; };
     const nextBtn = mk('Siguiente ▶', 'Guardar estado y abrir el siguiente AA pendiente', openNext, 'ftt-p-btn-p');
+    const skipBtn = mk('Saltar ⏭', 'Pasar al siguiente SIN marcar este AA como revisado (queda pendiente y se retoma al final)', skipNext);
     const reloadBtn = mk('⟳', 'Recargar la Card Time', () => { frame.src = current.url; });
     const homeBtn = mk('⌖', 'Regresar a la esquina inferior izquierda', () => { savePS({ left: null, top: null }); applyPosition(); });
     ui.minBtn = mk('—', 'Minimizar (Esc)', () => setMinimized(!minimized));
     const closeBtn = mk('✕', 'Cerrar (el AA se queda en la lista si no se editó)', closePanel);
-    hdr.append(title, live, nextBtn, reloadBtn, homeBtn, ui.minBtn, closeBtn);
+    hdr.append(title, live, skipBtn, nextBtn, reloadBtn, homeBtn, ui.minBtn, closeBtn);
     const body = document.createElement('div'); body.className = 'ftt-p-body';
     frame = document.createElement('iframe');
     body.appendChild(frame);
@@ -407,7 +490,9 @@
     if (!frame || !current) return;
     const c = readCard(frame.contentWindow);
     if (!c) { live.textContent = 'Cargando Card Time...'; return; }
-    let t = `ToT en Card: <b>${fmtMin(c.totMin)}</b> · ${c.totBars} barras`;
+    const lst = visibleRows(), pi = lst.indexOf(current);
+    const pos = (pi >= 0 ? `#${pi + 1}/${lst.length}${mgrFilter ? ' (' + esc(mgrFilter) + ')' : ''} \u00b7 ` : '') + (isSkipped(current) ? '↺ Saltado antes · ' : '');
+    let t = pos + `ToT en Card: <b>${fmtMin(c.totMin)}</b> · ${c.totBars} barras`;
     if (c.sending) t += ' · ⏳ enviando...';
     else if (c.submitted) t += ` · ✔ ${c.submitted} enviadas`;
     if (c.failed) t += ` · ⚠ ${c.failed} fallidas`;
@@ -428,18 +513,28 @@
     render();
   }
 
-  function openNext() {
-    if (busy()) { alert('Espera a que termine el envío.'); return; }
+  function advance(skip) {
+    if (busy()) { alert('Espera a que termine el env\u00edo.'); return; }
     const prev = current;
-    finalize(prev);
-    const list = visibleRows();
+    const list = visibleRows();          // orden actual de la tabla (antes de actualizar el estado)
     const idx = list.indexOf(prev);
-    const ordered = list.slice(idx + 1).concat(list.slice(0, idx + 1));
-    const next = ordered.find((r) => r !== prev && r.minutes > 0 && r.url && (r.status === 'pendiente' || isMissing(r)) && !r.touched);
+    if (skip) skipRow(prev); else finalize(prev);
+    const next = pickNext(list, idx, prev);
     current = null;
-    if (!next) { render(); if (live) live.innerHTML = '<b>No hay más AA pendientes</b>'; current = prev; return; }
+    if (!next) {
+      render();
+      const f = mgrFilter ? ' (' + esc(mgrFilter) + ')' : '';
+      if (live) live.innerHTML = skip && prev && isPendingWork(prev)
+        ? `<b>Es el \u00faltimo AA pendiente en esta lista${f}</b>`
+        : `<b>\u2714 No hay m\u00e1s AA pendientes en esta lista${f}</b>`;
+      current = prev;
+      if (prev) prev.tr.classList.add('ftt-current');
+      return;
+    }
     openPanel(next);
   }
+  function openNext() { advance(false); }
+  function skipNext() { advance(true); }
 
   document.addEventListener('keydown', (e) => {
     if (!panel) return;
@@ -454,17 +549,39 @@
     if (!table || table.dataset.fttDone) return;
     table.dataset.fttDone = '1';
 
-    rows = getDataRows(table).map((tr) => {
+    const headRow = table.querySelector('thead tr') || table.rows[0];
+    const heads = [...headRow.cells].map((th) => th.textContent.replace(/\s+/g, ' ').trim());
+    const mgrIdx = heads.map((h, i) => ({ h, i })).filter((x) => /manager|mgr|supervisor|gerente|jefe/i.test(x.h));
+    mgrCol = mgrIdx.length ? (mgrIdx.find((x) => /name|nombre/i.test(x.h)) || mgrIdx[0]).i : -1;
+
+    rows = getDataRows(table).map((tr, idx) => {
       const empId = tr.cells[0].innerText.trim();
       const name = tr.cells[1].innerText.trim();
       const link = tr.cells[0].querySelector('a[href*="timeDetails"]');
       const url = link ? new URL(link.getAttribute('href'), location.origin).href : '';
       const est = Math.max(0, (toNum(tr.cells[4].innerText) - toNum(tr.cells[3].innerText)) * 60);
-      return { tr, empId, name, url, est, minutes: est, fromCard: false, touched: false, card: null, scanState: null, status: est > 0 ? 'pendiente' : 'resuelto' };
+      const vals = [...tr.cells].map((c) => parseVal(c.textContent));
+      const mgr = (mgrCol >= 0 && tr.cells[mgrCol] ? tr.cells[mgrCol].textContent.replace(/\s+/g, ' ').trim() : '') || (mgrCol >= 0 ? '(Sin manager)' : '');
+      return { tr, idx, vals, mgr, empId, name, url, est, minutes: est, fromCard: false, touched: false, card: null, scanState: null, status: est > 0 ? 'pendiente' : 'resuelto' };
     });
 
-    const headRow = table.querySelector('thead tr') || table.rows[0];
-    ['Tiempo muerto', 'Estado', 'Transfer / Última edición', ''].forEach((t) => { const th = document.createElement('th'); th.textContent = t; headRow.appendChild(th); });
+    origCount = rows.length ? rows[0].tr.cells.length : heads.length;
+    const extra = ['Tiempo muerto', 'Estado', 'Transfer / \u00daltima edici\u00f3n'];
+    ui.colNames = heads.slice(0, origCount).concat(extra);
+    ui.ths = [...headRow.cells].slice(0, origCount);
+    extra.concat(['']).forEach((t, k) => { const th = document.createElement('th'); th.textContent = t; headRow.appendChild(th); if (k < extra.length) ui.ths[origCount + k] = th; });
+    // Clic en cualquier encabezado = ordenar por esa columna (el ▶ Siguiente sigue este orden)
+    ui.ths.forEach((th, i) => {
+      if (!th) return;
+      th.classList.add('ftt-th-sort');
+      th.title = 'Clic para ordenar por esta columna (otro clic invierte). El \u25b6 Siguiente sigue este orden.';
+      th.addEventListener('click', () => {
+        if (sortMode === 'col' && sortCol === i) sortDir = -sortDir;
+        else { sortCol = i; sortDir = (i === origCount) ? -1 : 1; }
+        sortMode = 'col'; savePrefs();
+        setTimeout(render, 0);           // después del ordenamiento nativo de FCLM (si lo hay)
+      });
+    });
 
     rows.forEach((r) => {
       r.cMin = r.tr.insertCell(-1);
@@ -483,11 +600,11 @@
     const body = document.createElement('div'); body.className = 'ftt-bar-body';
     const chip = (cls) => { const c = document.createElement('span'); c.className = 'ftt-chip ' + cls; return c; };
     ui.cAA = chip('ftt-chip-o'); ui.cMin = chip('ftt-chip-o'); ui.cRev = chip('ftt-chip-b'); ui.cOk = chip('ftt-chip-g');
-    ui.cTr = chip('ftt-chip-p'); ui.cMiss = chip('ftt-chip-r'); ui.cScan = chip('ftt-chip-scan');
+    ui.cTr = chip('ftt-chip-p'); ui.cMiss = chip('ftt-chip-r'); ui.cScan = chip('ftt-chip-scan'); ui.cProg = chip('ftt-chip-k');
     ui.cMiss.style.cursor = 'pointer'; ui.cMiss.title = 'Ver solo posibles transfers faltantes';
     ui.cMiss.onclick = () => { sel.value = 'miss'; viewMode = 'miss'; render(); };
     const sp = document.createElement('span'); sp.className = 'ftt-sp';
-    const search = document.createElement('input'); search.className = 'ftt-in'; search.placeholder = 'Buscar login o nombre...';
+    const search = document.createElement('input'); search.className = 'ftt-in'; search.placeholder = 'Buscar login, nombre o manager...';
     search.oninput = () => { query = search.value; render(); };
     const sel = document.createElement('select'); sel.className = 'ftt-sel';
     sel.innerHTML = '<option value="tm">Con tiempo muerto</option><option value="pend">Solo pendientes</option><option value="miss">⚠ Transfer faltante</option><option value="tr">Con transfer</option><option value="all">Todos</option>';
@@ -495,9 +612,35 @@
     const scanAll = document.createElement('button'); scanAll.className = 'ftt-btn'; scanAll.textContent = '⟳ Leer todas las Cards';
     scanAll.title = 'Lee la Card de todos los AA (incluye los que no tienen TM en el reporte)';
     scanAll.onclick = () => { rows.forEach((r) => { if (r.scanState !== 'loading') r.scanState = null; }); enqueueScan(rows); };
-    const startBtn = document.createElement('button'); startBtn.className = 'ftt-btn ftt-btn-p'; startBtn.textContent = '▶ Empezar por el mayor';
-    startBtn.onclick = () => { const r = visibleRows().find((x) => x.status === 'pendiente' && x.minutes > 0 && x.url); if (r) openPanel(r); };
-    body.append(ui.cAA, ui.cMin, ui.cRev, ui.cOk, ui.cTr, ui.cMiss, ui.cScan, sp, search, sel, scanAll, startBtn);
+    const startBtn = document.createElement('button'); startBtn.className = 'ftt-btn ftt-btn-p'; startBtn.textContent = '▶ Empezar en orden';
+    startBtn.title = 'Abre el primer AA pendiente según el orden y filtro actuales';
+    startBtn.onclick = () => { const r = pickNext(visibleRows(), -1, null); if (r) openPanel(r); else alert('No hay AA pendientes en esta lista.'); };
+
+    const sortSel = document.createElement('select'); sortSel.className = 'ftt-sel';
+    sortSel.title = 'Orden de la lista. El \u25b6 Siguiente sigue este orden. Tambi\u00e9n puedes dar clic en cualquier encabezado.';
+    sortSel.innerHTML = '<option value="tm">Orden: mayor TM</option><option value="col"></option><option value="orig">Orden: original del reporte</option>' +
+      (mgrCol >= 0 ? '<option value="mgr">Orden: manager \u2192 mayor TM</option>' : '');
+    ui.sortSel = sortSel; ui.colOpt = sortSel.querySelector('option[value="col"]');
+    sortSel.onchange = () => { sortMode = sortSel.value; savePrefs(); render(); };
+
+    const mgrSel = document.createElement('select'); mgrSel.className = 'ftt-sel'; mgrSel.title = 'Trabajar solo los AA de un manager';
+    ui.mgrOpts = {};
+    if (mgrCol >= 0) {
+      const all = document.createElement('option'); all.value = ''; all.textContent = 'Todos los managers'; mgrSel.appendChild(all);
+      [...new Set(rows.map((r) => r.mgr))].sort((a, b) => a.localeCompare(b, 'es')).forEach((m) => {
+        const o = document.createElement('option'); o.value = m; o.textContent = m; mgrSel.appendChild(o); ui.mgrOpts[m] = o;
+      });
+      mgrSel.onchange = () => { mgrFilter = mgrSel.value; render(); };
+    } else mgrSel.style.display = 'none';
+
+    // Restaurar el último orden usado
+    const pp = loadPS();
+    if (['tm', 'orig', 'col', 'mgr'].includes(pp.sortMode)) {
+      sortMode = pp.sortMode; sortCol = typeof pp.sortCol === 'number' ? pp.sortCol : -1; sortDir = pp.sortDir === -1 ? -1 : 1;
+      if (sortMode === 'col' && !(sortCol >= 0 && sortCol < origCount + 3)) sortMode = 'tm';
+      if (sortMode === 'mgr' && mgrCol < 0) sortMode = 'tm';
+    }
+    body.append(ui.cAA, ui.cMin, ui.cRev, ui.cOk, ui.cTr, ui.cMiss, ui.cProg, ui.cScan, sp, search, mgrSel, sel, sortSel, scanAll, startBtn);
     bar.appendChild(body);
     table.parentNode.insertBefore(bar, table);
 
