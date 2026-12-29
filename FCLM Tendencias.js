@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         FCLM Tendencias
 // @namespace    datonat.fclm.tendencias
-// @version      3.9
+// @version      3.10
 // @description  Tendencias mensual / semanal / diaria de productividad (TLC1 / QYY7) con lectura en lenguaje claro, turnos Día/Noche, Excel y Plan semanal (PDF/Excel) vs real con histórico entre semanas.
 // @author       datonat
-// @updateURL    https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM%20Tendencias.js
-// @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM%20Tendencias.js
+// @updateURL    https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Tendencias.user.js
+// @downloadURL  https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Tendencias.user.js
 // @match        https://fclm-portal.amazon.com/*
 // @match        https://*.proxy.amazon.com/*
 // @require      https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js
@@ -26,7 +26,11 @@
 // ==/UserScript==
 
 /* =====================================================================
- *  FCLM Tendencias v3.9
+ *  FCLM Tendencias v3.10
+ *  - v3.10: "Vale ~X h" de cada acción ya no pasa de lo que el proceso pierde contra la meta (antes Support/PS/Lead
+ *           mostraba todas las horas indirectas de más); aviso y tooltip "sin meta en FCLM" cuando hay volumen y horas
+ *           pero FCLM no tiene meta; el archivo pasa a FCLM_Tendencias.user.js y ⬆ Actualizar abre el .user.js directo
+ *           (la página intermedia de tampermonkey.net se quedaba en blanco)
  *  - v3.9: Tendencia mensual: los meses cerrados que se guardaron sin renglones de un proceso ya no se quedan
  *          congelados (⟳ Actualizar los vuelve a pedir una vez); si FCLM sigue sin mandarlos, el mes se arma con los
  *          días cerrados cuando están todos descargados; aviso con los meses sin dato y botón para volver a bajarlos;
@@ -87,7 +91,7 @@
   if (window.__FCT2_LOADED__) return;
   window.__FCT2_LOADED__ = true;
 
-  const VER = '3.9';
+  const VER = '3.10';
   const TAB = Math.random().toString(36).slice(2);
   const W = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
   // Chart.js envuelto para guardar la configuración de cada gráfica (la usa el modo presentación)
@@ -635,7 +639,7 @@
       let plan = null;
       if (m === 'r') plan = mval(s, k, 'pl');
       if (m === 'jph') { const f = frOf(wh, k); plan = f ? f.plan : null; }
-      out.push({ start: s.start, label: pLabel(span, s.start, true), val, final: s.final, plan, al: s.p && s.p[k] && s.p[k].al, empty: s.empty, upto: s.upto, ts: s.ts, dd: s.p && s.p[k] && s.p[k].dd, has: hasProc(s, k), sv: s.sv });
+      out.push({ start: s.start, label: pLabel(span, s.start, true), val, final: s.final, plan, al: s.p && s.p[k] && s.p[k].al, empty: s.empty, upto: s.upto, ts: s.ts, dd: s.p && s.p[k] && s.p[k].dd, has: hasProc(s, k), sv: s.sv, noPl: hasProc(s, k) && !(s.p[k].pl) && !(s.p[k].hp) });
     }
     return out.sort((a, b) => a.start < b.start ? -1 : 1);
   }
@@ -1061,12 +1065,15 @@
     // 6 · sin causa clara
     if (!R.length) R.push({ n: 6, cause: r3 ? 'ni el ritmo (JPH) ni la densidad explican la caída: revisar las horas del proceso en el PPR' : 'no se explica por volumen, horas indirectas ni mezcla', act: DOCK.has(k) ? dockAct('') : 'Revisar en piso qué cambió (equipo, carga, ausentismo, layout).',
       hrs: out.dhPer != null && out.dhPer < 0 ? -out.dhPer : null, per });
+    // v3.10: lo que "vale" una acción no puede pasar de lo que el proceso pierde contra la meta en la misma ventana
+    const cap = out.dhPer != null && out.dhPer < 0 ? -out.dhPer : null;
+    R.forEach(a => { if (cap != null && a.hrs != null && a.per === per && a.hrs > cap) { a.raw = a.hrs; a.hrs = cap; a.capped = true; } });
     out.acts = R.slice(0, 2);
     out.mixOnly = mix && out.acts.every(a => a.mix);
     return out;
   }
   const hh = v => v < 10 ? f1(v) : fInt(v);
-  const actTxt = (a, span) => a.act + (a.hrs != null && a.hrs >= 0.5 ? ` Vale ~${hh(a.hrs)} h ${a.per} (${hcTxt(a.hrs, a.hcSpan || span)}).` : '');
+  const actTxt = (a, span) => a.act + (a.hrs != null && a.hrs >= 0.5 ? ` Vale ${a.capped ? 'hasta ' : ''}~${hh(a.hrs)} h ${a.per} (${hcTxt(a.hrs, a.hcSpan || span)})${a.capped ? `, que es lo que se pierde contra la meta${a.n === 2 ? '; las horas indirectas subieron ~' + hh(a.raw) + ' h ' + a.per + ', pero no todas se recuperan en el %' : ' (el cálculo directo daba ~' + hh(a.raw) + ' h)'}` : ''}.` : '');
   const highTxt = d => d.high != null ? ` Ojo: lleva ~${f1(d.high)}% promedio en los últimos 4; un nivel tan alto suele indicar meta baja u horas cargadas a otro proceso (ej. Support). Revisar la meta antes de presentarlo como logro; las horas de más se pueden prestar a un proceso corto de gente.` : '';
   function doRow(d) {
     const r3 = d.rdx3, perN = 'por ' + SPAN_N[d.span];
@@ -1485,6 +1492,10 @@
     const noRowTried = noRows.length && noRows.every(z => z.p.sv === VER);
     const noRowTxt = noRows.length && !SYNC.running ? `<div class="fct-warn">⚠ ${esc([...new Set(noRows.map(z => z.x.s.pr.n))].join(' / '))}: el reporte de FCLM de <b>${esc(noRowLbl.slice(0, 8).join(', '))}</b>${noRowLbl.length > 8 ? ' y ' + (noRowLbl.length - 8) + ' más' : ''} quedó guardado sin renglones de ese proceso, por eso la gráfica no tiene punto ahí.
         ${noRowTried ? ' Ya se volvió a pedir con esta versión y FCLM lo sigue mandando sin ese proceso; si los días de ese mes están descargados, el mes se arma con ellos (Ajustes → días hacia atrás).' : ''} <a href="#" id="fct-redo">Volver a descargar esos ${SPAN_P[ST.span]}</a>.</div>` : '';
+    // v3.10: hay volumen y horas pero FCLM no tiene meta → no hay % to Plan ni horas ganadas/perdidas
+    const planM = ST.metric === 'pct' || ST.metric === 'dh';
+    const noPl = planM ? SER.flatMap(x => x.d.filter(p => p.noPl && p.val == null && !(x.s.pr && x.s.pr.rc)).map(p => ({ x, p }))) : [];
+    const noPlTxt = noPl.length ? `<div class="fct-warn">ⓘ <b>Sin meta en FCLM:</b> ${[...new Set(noPl.map(z => z.x.s.pr.n))].map(n => { const l = [...new Set(noPl.filter(z => z.x.s.pr.n === n).map(z => z.p.label))]; return esc(n) + ' en ' + esc(l.slice(0, 8).join(', ')) + (l.length > 8 ? ' y ' + (l.length - 8) + ' más' : ''); }).join(' · ')}. Hay volumen y horas, pero FCLM no tenía meta (Plan Productivity) en ese ${SPAN_N[ST.span]}, así que no hay ${esc(M.n)}. No es un hueco de descarga: cambia a Volumen, Horas o Rate para verlo.</div>` : '';
     const fin = st => SER.every(x => { const p = x.d.find(q => q.start === st); return !p || p.final; });
     const labels = starts.map(st => pLabel(ST.span, st, true) + (fin(st) ? '' : '*'));
     const winOf = st => mode === 'ALL' ? '' : mode === 'DN' ? ` · ☀ ${shiftWinTxt(st, 'D')} · 🌙 ${shiftWinTxt(st, 'N')}` : ` · ${SHIFT_TAG[mode].trim()} ${shiftWinTxt(st, mode)}`;
@@ -1503,7 +1514,7 @@
     // KPIs (estilo v1)
     const kpis = SER.map(x => {
       const g = x.d.filter(p => p.val != null);
-      if (!g.length) return `<div class="fct-kpi" style="border-left-color:${x.col}"><div class="fct-kn">${esc(nm(x))}</div><div class="fct-kv" style="color:#636366;font-size:14px">sin datos</div></div>`;
+      if (!g.length) return `<div class="fct-kpi" style="border-left-color:${x.col}"><div class="fct-kn">${esc(nm(x))}</div><div class="fct-kv" style="color:#636366;font-size:14px">${planM && x.d.some(p => p.noPl) ? 'sin meta en FCLM' : 'sin datos'}</div></div>`;
       const last = g[g.length - 1], prev = g[g.length - 2];
       const a = avg(g.map(p => p.val)); const tr = trendTxt(x.lr, a, M.hi);
       const dlt = prev ? last.val - prev.val : null;
@@ -1520,7 +1531,7 @@
     const tbl = `<div class="fct-tw"><table class="fct-tbl"><thead><tr><th>Proceso · ${esc(M.n)}</th>${labels.map((l, i) => `<th title="${esc(winOf(starts[i]).replace(/^ · /, ''))}">${esc(l)}</th>`).join('')}<th class="sep">Promedio</th><th>Mejor</th><th>Peor</th><th>Δ vs ant.</th><th>Pendiente / ${SPAN_N[ST.span]}</th><th>Tendencia</th></tr></thead><tbody>
       ${SER.map(x => {
         const g = x.vals.filter(v => v != null);
-        const cells = x.vals.map((v, i) => { const pc = x.pct[i]; const c = v == null ? '#48484a' : isPctM(ST.metric) ? semColor(v) : (pc != null ? semColor(pc) : '#f5f5f7'); return `<td style="color:${c}" title="${pc != null ? '% to Plan ' + f1(pc) + '%' : ''}">${M.f(v)}</td>`; }).join('');
+        const cells = x.vals.map((v, i) => { const pc = x.pct[i]; const c = v == null ? '#48484a' : isPctM(ST.metric) ? semColor(v) : (pc != null ? semColor(pc) : '#f5f5f7'); const np = v == null && planM && x.mp[starts[i]] && x.mp[starts[i]].noPl; return `<td style="color:${c}" title="${np ? 'FCLM no tenía meta en este periodo' : pc != null ? '% to Plan ' + f1(pc) + '%' : ''}">${np ? '<span style="font-size:10px">sin meta</span>' : M.f(v)}</td>`; }).join('');
         if (!g.length) return `<tr><td class="fct-tn"><i style="background:${x.col}"></i>${esc(nm(x))}</td>${cells}<td class="sep" colspan="6" style="color:#48484a;text-align:center">sin datos</td></tr>`;
         const best = M.hi === false ? Math.min(...g) : Math.max(...g), worst = M.hi === false ? Math.max(...g) : Math.min(...g);
         const dl = g.length > 1 ? g[g.length - 1] - g[g.length - 2] : null; const tr = trendTxt(x.lr, avg(g), M.hi);
@@ -1557,7 +1568,7 @@
     const c2title = mode === 'DN' ? 'Promedio por cuadrante (Front Day · Front Night · Back Day · Back Night)'
       : `${pm === 'jphPct' ? 'JPH/UPH % vs meta' : '% to Plan'} · semáforo (≥${CFG.green}% verde · ≥${CFG.yellow}% amarillo)`;
     const prSpans = mode === 'DN' ? ['TD', 'TN'] : mode === 'ALL' ? [ST.span] : ['T' + mode];
-    main.innerHTML = `${missTxt}${noRowTxt}${prioHtml(priorities(nodes, prSpans, ST.from, ST.to), prSpans)}<div class="fct-kpis">${kpis}</div>
+    main.innerHTML = `${missTxt}${noRowTxt}${noPlTxt}${prioHtml(priorities(nodes, prSpans, ST.from, ST.to), prSpans)}<div class="fct-kpis">${kpis}</div>
       <div class="fct-grid2">
         <div class="fct-card"><div class="fct-sec">${esc(M.n)} · ${mode === 'ALL' ? { M: 'Mensual', W: 'Semanal', D: 'Diaria' }[ST.span] : 'por turno'}</div><div class="fct-cv"><canvas id="fct-c1"></canvas></div></div>
         <div class="fct-card"><div class="fct-sec">${c2title}</div><div class="fct-cv"><canvas id="fct-c2"></canvas></div></div>
@@ -1591,7 +1602,7 @@
     if (isPctM(ST.metric)) ds.push({ label: 'Meta 100%', data: starts.map(() => 100), borderColor: 'rgba(255,255,255,.35)', borderDash: [4, 4], borderWidth: 1, pointRadius: 0 });
     CH.push(new C(main.querySelector('#fct-c1'), { type: 'line', data: { labels, datasets: ds },
       options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false },
-        plugins: { legend, tooltip: { callbacks: { title: ttTitle, label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw)) + ttCut(c) } } },
+        plugins: { legend, tooltip: { callbacks: { title: ttTitle, label: c => { const p = c.dataset.fx && c.dataset.fx.mp[starts[c.dataIndex]]; return c.dataset.label + ': ' + (c.raw == null ? (planM && p && p.noPl ? 'sin meta en FCLM' : '—') : M.f(c.raw)) + ttCut(c); } } } },
         scales: { x: { grid }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
     if (mode === 'DN') {
       const qd = sel.slice(0, 5).map((s, i) => { const q = quadStats(s.wh, s.k, ST.metric, ST.from, ST.to); const col = PALETTE[i % PALETTE.length];
@@ -1602,7 +1613,7 @@
       const ds2 = SER.map(x => ({ fx: x, label: nm(x), data: x.pct, borderColor: x.col, borderWidth: 2, borderRadius: 3, backgroundColor: x.pct.map(v => v == null ? 'transparent' : hexA(semColor(v), .7)) }));
       CH.push(new C(main.querySelector('#fct-c2'), { type: 'bar', data: { labels, datasets: ds2 },
         options: { responsive: true, maintainAspectRatio: false, animation: false,
-          plugins: { legend, tooltip: { callbacks: { title: ttTitle, label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : f1(c.raw) + '%') + ttCut(c) } } },
+          plugins: { legend, tooltip: { callbacks: { title: ttTitle, label: c => { const p = c.dataset.fx && c.dataset.fx.mp[starts[c.dataIndex]]; return c.dataset.label + ': ' + (c.raw == null ? (p && p.noPl ? 'sin meta en FCLM' : '—') : f1(c.raw) + '%') + ttCut(c); } } } },
           scales: { x: { grid }, y: { grid, suggestedMin: 60, ticks: { callback: v => v + '%' } } } } }));
     }
     let dowDrawn = false;
@@ -3253,7 +3264,7 @@
   /* =====================================================================
    *  ACTUALIZACIÓN DESDE GITHUB
    * ===================================================================== */
-  const UPD_URL = 'https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM%20Tendencias.js';
+  const UPD_URL = 'https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Tendencias.user.js';
   const UPD = { busy: false, latest: GS.get('updLatest', null), ts: GS.get('updTs', 0) };
   const verCmp = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0 ? 1 : -1; } return 0; };
   const hasUpdate = () => !!UPD.latest && verCmp(UPD.latest, VER) > 0;
@@ -3276,9 +3287,10 @@
     finally { UPD.busy = false; updUpdBtn(); }
   }
   function installUpdate() {
-    // la página de instalación de Tampermonkey acepta cualquier URL (el archivo no termina en .user.js)
-    window.open('https://www.tampermonkey.net/script_installation.php#url=' + encodeURIComponent(UPD_URL), '_blank');
-    toast('Se abrió Tampermonkey: pulsa "Actualizar" (Update) y después recarga FCLM. Tu histórico no se borra.', 12000);
+    // v3.10: Tampermonkey intercepta cualquier URL que termine en .user.js y abre su pantalla de instalación;
+    //        la página intermedia de tampermonkey.net (script_installation.php) a veces no la toma y se queda en blanco
+    window.open(UPD_URL + '?v=' + encodeURIComponent(UPD.latest || Date.now()), '_blank');
+    toast('Se abrió la instalación de Tampermonkey: pulsa "Actualizar" (Update) y recarga FCLM. Tu histórico no se borra. Si solo ves texto, usa el icono de Tampermonkey → "Buscar actualizaciones de scripts".', 14000);
   }
   function updUpdBtn() {
     const nv = hasUpdate(), last = UPD.ts ? new Date(UPD.ts).toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short', hourCycle: 'h23' }) : 'nunca';
