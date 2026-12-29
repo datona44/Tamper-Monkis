@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FCLM Tendencias
 // @namespace    datonat.fclm.tendencias
-// @version      3.1
+// @version      3.9
 // @description  Tendencias mensual / semanal / diaria de productividad (TLC1 / QYY7) con lectura en lenguaje claro, turnos Día/Noche, Excel y Plan semanal (PDF/Excel) vs real con histórico entre semanas.
 // @author       datonat
 // @updateURL    https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM%20Tendencias.js
@@ -26,7 +26,34 @@
 // ==/UserScript==
 
 /* =====================================================================
- *  FCLM Tendencias v3.1
+ *  FCLM Tendencias v3.9
+ *  - v3.9: Tendencia mensual: los meses cerrados que se guardaron sin renglones de un proceso ya no se quedan
+ *          congelados (⟳ Actualizar los vuelve a pedir una vez); si FCLM sigue sin mandarlos, el mes se arma con los
+ *          días cerrados cuando están todos descargados; aviso con los meses sin dato y botón para volver a bajarlos;
+ *          __FCT2__.diagM() en consola muestra qué trae cada mes guardado
+ *  - v3.8: nueva pestaña 📣 Planeación: horas perdidas por densidad (mezcla) por proceso y turno en HC, con la
+ *          meta de rate que corresponde a la carga real; metas a revisar (≥ 120% sostenido, con Support); horas
+ *          perdidas por ritmo (lo que sí es de piso). Se copia listo para correo o Slack
+ *  - v3.7: En vivo: si el proceso va en ritmo (JPH ≥ 95% de la meta), ya no dice 'no realista': dice que depende de
+ *          la carga y qué densidad necesita para cerrar en meta. Marca ⚡ las horas más de 50 pts arriba de su normal
+ *          (posible atípica alta: revisar en FCLM) y muestra el cierre sin esa hora
+ *  - v3.6: 🔎 Enfoque compara por turno cuando A y B tienen distinto número de turnos, avisa si los periodos se
+ *          enciman (compara contra B sin los días de A), deja fuera el turno en curso, no proyecta un periodo cerrado,
+ *          agrega ⚖ ritmo vs densidad (total, por cuadrante y por turno) con 'Qué hacer', y explica los cuadrantes en
+ *          orden de tiempo (de qué periodo a cuál empeoró). En vivo/Tendencias: con ritmo vs densidad ya no aparece la
+ *          frase de volumen contra horas que se contradecía con 'es mezcla'
+ *  - v3.5: ⚖ ritmo vs densidad (JPH contra la meta JPH): separa las horas perdidas por mezcla y por ritmo, por periodo,
+ *          en Tendencias y en En vivo; En vivo dice si cerrar en meta es realista, marca el cierre preliminar y
+ *          muestra el % solo con horas cerradas y las horas indirectas de Transfer Out; Prioridades usa la misma
+ *          ventana que la tarjeta; Dónde sobran horas ya no muestra procesos indirectos
+ *  - v3.4: el tooltip y la tabla muestran la ventana real del turno (ej. Lun 21-Dic 🌙 19:00 → Mar 22 05:30) y, en periodos
+ *          en curso, hasta qué hora llega el dato; al abrir Tendencias el turno en curso se vuelve a pedir si tiene más de 15 min
+ *  - v3.3: Prioridades por turno (Día vs Noche) + 💪 Dónde sobran horas; detecta cambio de nivel; la mezcla se confirma con
+ *          los jobs por hora; Dock revisa carga antes que coaching; riesgo y acción con la misma base (últimos 3 cerrados);
+ *          Cómo vamos usa el último periodo cerrado; proyección con rango; regla de meta baja (≥120% sostenido)
+ *  - v3.2: análisis para decidir: 🎯 Prioridades (top 3 por horas en riesgo), filtro señal real vs variación normal,
+ *          causas separadas (mezcla/densidad, horas indirectas, plantilla vs volumen, cuadrante, saturación) y
+ *          4a línea "Qué hacer" con horas y HC (duración real del turno: Day 12 h, Night 10.5 h)
  *  - v3.1: limpieza: se quitó código sin uso y la métrica "Meta de rate" (ya se ve como línea en Rate);
  *          "Rate vs año pasado" solo aparece si FCLM trae datos YOY; Ajustes técnicos en "Avanzado";
  *          🧪 Verificar datos (Ajustes) revisa si DA (RC Summary) y DA Bldg to Bldg son el mismo número y si hay YOY
@@ -60,7 +87,7 @@
   if (window.__FCT2_LOADED__) return;
   window.__FCT2_LOADED__ = true;
 
-  const VER = '3.1';
+  const VER = '3.9';
   const TAB = Math.random().toString(36).slice(2);
   const W = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
   // Chart.js envuelto para guardar la configuración de cada gráfica (la usa el modo presentación)
@@ -86,7 +113,7 @@
     autoSync: true, syncHours: 4,
     daysBack: 90, weeksBack: 26, monthsBack: 13, frDays: 35,
     conc: 3, green: 100, yellow: 90, planGreen: 95, planYellow: 85,
-    nodes: ['TLC1', 'QYY7'], frPlan: {}, shiftDays: 35, shiftFrDays: 35, shiftX: true, aaMinH: 4, aaMode: 'ALL', liveOn: true, liveMin: 20, liveAlert: 85, liveNotify: false, liveSettle: 20, liveMinH: 0.5, stopMin: 30, stopTol: 15,
+    nodes: ['TLC1', 'QYY7'], frPlan: {}, shiftDays: 35, shiftFrDays: 35, shiftX: true, aaMinH: 4, aaMode: 'ALL', liveOn: true, liveMin: 20, liveAlert: 85, liveNotify: false, liveSettle: 20, liveMinH: 0.5, stopMin: 30, stopTol: 15, decBase: 4, indPts: 3, highPct: 120,
     breaks: { TLC1: { D: '10:30-11:00, 15:00-15:30', N: '23:30-00:00, 03:00-03:30' }, QYY7: { D: '10:30-11:00, 15:00-15:30', N: '23:30-00:00, 03:00-03:30' } },
   };
   let CFG = Object.assign({}, DEF, GS.get('cfg', {}));
@@ -199,6 +226,10 @@
     const en = new Date(d); en.setHours(0, 0, 0, 0); en.setTime(en.getTime() + (w.e[0] * 60 + w.e[1]) * 60e3);
     return { st, en };
   }
+  const hhmm = t => { const d = new Date(t); return pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+  // ventana real del turno: "19:00 → Mar 22 05:30" (el Night cuenta en la fecha en que inicia)
+  function shiftWinTxt(date, sh) { const { st, en } = shiftWin(date, sh); return hhmm(st) + ' → ' + (en.getDate() !== st.getDate() ? DIA[en.getDay()] + ' ' + en.getDate() + ' ' : '') + hhmm(en); }
+  const cutTxt = p => p && !p.final ? ' (' + (p.upto ? 'datos hasta ' + hhmm(p.upto) : 'descargado ' + hhmm(p.ts)) + ')' : '';
   // Front = turnos que inician de domingo a miércoles · Back = de miércoles a sábado → el miércoles cuenta en AMBOS
   const quadsOf = (date, sh) => { if (sh === 'X') return ['Fuera de turno']; const d = parseISO(date).getDay(), s = sh === 'D' ? 'Day' : 'Night', o = []; if (d <= 3) o.push('Front ' + s); if (d >= 3) o.push('Back ' + s); return o; };
   const quadOf = (date, sh) => quadsOf(date, sh).join(' + ');
@@ -336,7 +367,48 @@
     if (SNAP_CACHE) return SNAP_CACHE;
     const m = {};
     for (const k of GS.keys()) if (k.startsWith('S|')) { const s = GS.get(k); if (s) m[k] = s; }
+    try { deriveMonths(m); } catch (e) { console.warn('[FCT] deriveMonths', e); }
     SNAP_CACHE = m; return m;
+  }
+  const hasProc = (s, k) => !!(s && s.p && s.p[k] && (s.p[k].v || s.p[k].h));
+  // v3.9: mes cerrado guardado "final" pero sin renglones de los procesos pedidos → se vuelve a pedir una vez por versión
+  const monthNoData = (s, keys) => !!(s && s.final && !s.empty && keys && keys.length && s.sv !== VER
+    && (Object.keys(s.p || {}).length === 0 || keys.filter(k => procOf(s.wh, k)).every(k => !hasProc(s, k))));
+  // v3.9: si el PPR mensual no trae un proceso (o el mes no está), el mes cerrado se arma con sus días cerrados
+  //       (solo si están todos los días descargados; hasta 3 días vacíos se aceptan: festivos / sin operación)
+  function deriveMonths(m) {
+    const t = today0(), minD = addDays(t, -366), D = {};
+    for (const key in m) { const s = m[key]; if (s && s.span === 'D') D[s.wh + '|' + s.start] = s; }
+    for (const wh of Object.keys(NODES)) {
+      for (let i = 1; i <= 13; i++) {
+        const ms = new Date(t.getFullYear(), t.getMonth() - i, 1); if (ms < minD) break;
+        const st = iso(ms), mk = skey(wh, 'M', st), M0 = m[mk], end = periodEnd('M', st);
+        if (end > t) continue;   // solo meses cerrados
+        const need = NODES[wh].procs.filter(pr => !hasProc(M0, pr.k)); if (!need.length) continue;
+        const days = []; let ok = true, nEmpty = 0;
+        for (let d = new Date(ms); d < end; d = addDays(d, 1)) {
+          const s = D[wh + '|' + iso(d)];
+          if (!s || !s.final) { ok = false; break; }
+          if (s.empty) { nEmpty++; continue; }
+          days.push(s);
+        }
+        if (!ok || !days.length || nEmpty > 3) continue;
+        const p = Object.assign({}, (M0 && M0.p) || {}), fr = Object.assign({}, (M0 && M0.fr) || {}); let add = 0;
+        for (const pr of need) {
+          let v = 0, h = 0, hp = 0, hpH = 0, vP = 0, dh = 0, n = 0;
+          for (const s of days) { const o = s.p && s.p[pr.k]; if (!o || !(o.v || o.h)) continue; n++; v += o.v || 0; h += o.h || 0; if (o.hp) { hp += o.hp; hpH += o.h || 0; vP += o.v || 0; dh += o.dh || 0; } }
+          if (!n) continue;
+          p[pr.k] = { v, h, r: h ? v / h : null, pl: hp ? vP / hp : null, hp: hp || null, dh: hp ? dh : null, pct: hp && hpH ? hp / hpH * 100 : null, yr: null, dd: n };
+          add++;
+          if (!fr[pr.k] && days.every(s => s.fr && s.fr[pr.k])) {
+            const z = [0, 0, 0, 0, 0, 0, 0]; days.forEach(s => [0, 1, 3, 5].forEach(j => { z[j] += s.fr[pr.k][j] || 0; }));
+            if (z[0]) { z[2] = z[1] / z[0]; z[4] = z[3] / z[0]; z[6] = z[5] / z[0]; fr[pr.k] = z; }
+          }
+        }
+        if (!add) continue;
+        m[mk] = Object.assign({ wh, span: 'M', start: st, n: 0, ts: Date.now() }, M0 || {}, { p, fr, final: true, empty: false, derived: true });
+      }
+    }
   }
   const invalidate = () => { SNAP_CACHE = null; };
   function buildSnap(wh, span, start, ppr, fr) {
@@ -345,7 +417,7 @@
       const hit = pickProc(ppr, pr);
       if (hit) { p[pr.k] = compact(hit.o); if (hit.al) p[pr.k].al = pr.names[hit.al]; }
     }
-    return { wh, span, start, final: isFinal(span, start) && ppr.n > 0, ts: Date.now(), p, fr: fr || {}, n: ppr.n, empty: ppr.n === 0 };
+    return { wh, span, start, final: isFinal(span, start) && ppr.n > 0, ts: Date.now(), p, fr: fr || {}, n: ppr.n, empty: ppr.n === 0, sv: VER };
   }
   function wantedPeriods() {
     const t = today0(); const out = [];
@@ -373,8 +445,8 @@
             if (s.old) continue;
             if (!retryEmpty && Date.now() - s.ts < 6 * 3600e3) continue;
           } else {
-            if (s.final) continue;
-            if (Date.now() - s.ts < 30 * 60e3) continue;
+            if (s.final && !(span === 'M' && monthNoData(s, NODES[wh].procs.map(pr => pr.k)))) continue;
+            if (!s.final && Date.now() - s.ts < 30 * 60e3) continue;
           }
         }
         jobs.push({ wh, span, start, r });
@@ -399,7 +471,7 @@
       const s = GS.get(skey(wh, span, start)); const fk = o.frKeys && span[0] === 'T' ? o.frKeys.filter(k => NODES[wh] && NODES[wh].fr.some(f => f.k === k)) : null;
       if (s && !o.force) {
         if (s.empty) { if (s.old || (!o.retryEmpty && Date.now() - s.ts < 6 * 3600e3)) continue; }
-        else if (s.final) { if (!(fk && fk.some(k => !(s.fr && s.fr[k]) && !(s.frTried || []).includes(k)))) continue; }
+        else if (s.final) { if (!(fk && fk.some(k => !(s.fr && s.fr[k]) && !(s.frTried || []).includes(k))) && !(span === 'M' && monthNoData(s, o.need))) continue; }
         else if (Date.now() - s.ts < 30 * 60e3) continue;
       }
       const j = { wh, span, start, r: 0 }; if (fk) j.frKeys = fk; jobs.push(j);
@@ -563,7 +635,7 @@
       let plan = null;
       if (m === 'r') plan = mval(s, k, 'pl');
       if (m === 'jph') { const f = frOf(wh, k); plan = f ? f.plan : null; }
-      out.push({ start: s.start, label: pLabel(span, s.start, true), val, final: s.final, plan, al: s.p && s.p[k] && s.p[k].al, empty: s.empty });
+      out.push({ start: s.start, label: pLabel(span, s.start, true), val, final: s.final, plan, al: s.p && s.p[k] && s.p[k].al, empty: s.empty, upto: s.upto, ts: s.ts, dd: s.p && s.p[k] && s.p[k].dd, has: hasProc(s, k), sv: s.sv });
     }
     return out.sort((a, b) => a.start < b.start ? -1 : 1);
   }
@@ -628,7 +700,7 @@
       const a = avg(vals);
       if (M.sum) {
         const tot = sum(got.map(g => g.val));
-        if (m === 'dh') out.push({ lvl: tot >= 0 ? 'good' : 'bad', t: `En todo el rango se ${tot >= 0 ? 'ganaron' : 'perdieron'} ${fInt(Math.abs(tot))} horas contra la meta (≈ ${fInt(Math.abs(tot) / 10)} turnos-persona de 10 h).` });
+        if (m === 'dh') out.push({ lvl: tot >= 0 ? 'good' : 'bad', t: `En todo el rango se ${tot >= 0 ? 'ganaron' : 'perdieron'} ${fInt(Math.abs(tot))} horas contra la meta (${hcTxt(Math.abs(tot), span)}).` });
         else out.push({ lvl: 'info', t: `Total del rango: ${M.f(tot)}${M.u === 'h' ? ' h' : ''}; promedio por ${SPAN_N[span]}: ${M.f(a)}.` });
       }
       const best = got.reduce((x, y) => ((M.hi === false ? y.val < x.val : y.val > x.val) ? y : x));
@@ -778,7 +850,16 @@
   }
   const pcg = (a, b) => (a != null && b) ? (a / b - 1) * 100 : null;
   const sgp = (v, d = 0) => v == null ? '—' : (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(d) + '%';
-  // o: { name, cur, prev, prevLbl, per, perP, vals, horizon, dhPer, extraWhy, partial }
+  // proyección lineal con rango (≈ ±1 error estándar), limitada a lo visto en el rango ± 25% de su amplitud
+  function projRange(g, hz) {
+    const lr = linreg(g), n = g.length; if (!lr) return null;
+    const res = g.map((y, i) => y - lr.at(i)), sr = Math.sqrt(sum(res.map(r => r * r)) / Math.max(1, n - 2));
+    const xm = (n - 1) / 2, sxx = sum(g.map((_, i) => (i - xm) ** 2)) || 1, x0 = n - 1 + hz;
+    const se = sr * Math.sqrt(1 + 1 / n + (x0 - xm) ** 2 / sxx), mn = Math.min(...g), mx = Math.max(...g), amp = mx - mn;
+    const lo0 = Math.max(0, mn - amp * 0.25), hi0 = mx + amp * 0.25, cl = v => Math.max(lo0, Math.min(hi0, v)), mid = lr.at(x0);
+    return { mid: cl(mid), lo: cl(mid - se), hi: cl(mid + se), capped: mid + se > hi0 || mid - se < lo0 };
+  }
+  // o: { name, cur, prev, prevLbl, per, perP, vals, horizon, dhPer, extraWhy, partial, sig }
   function explain3(o) {
     const cur = o.cur, prev = o.prev, hasPlan = cur.pct != null;
     const lv = hasPlan ? (cur.pct >= CFG.green ? 'good' : cur.pct >= CFG.yellow ? 'warn' : 'bad') : 'info';
@@ -788,7 +869,7 @@
     how += '.';
     let why = '';
     const dr = prev ? pcg(cur.r, prev.r) : null;
-    if (prev && dr != null) {
+    if (prev && dr != null && !o.skipVol) {
       const dv = pcg(cur.v, prev.v), dhh = pcg(cur.h, prev.h);
       if (o.partial) why = `El periodo sigue en curso: volumen y horas aún son parciales. El rate va ${sgp(dr, 1)} contra ${o.prevLbl}.`;
       else if (Math.abs(dr) < 2) why = `El rate casi no cambió (${sgp(dr, 1)}): volumen (${sgp(dv)}) y horas (${sgp(dhh)}) se movieron juntos.`;
@@ -796,18 +877,29 @@
         : `Las horas crecieron ${sgp(dhh)} contra ${sgp(dv)} del volumen: se usó más gente para el mismo trabajo (rate ${sgp(dr, 1)}).`;
       else why = `El rate mejora ${sgp(dr, 1)}: volumen ${sgp(dv)} con horas ${sgp(dhh)}${dhh < 0 ? ' — se produjo más con menos horas' : dhh < dv ? ' — el volumen creció más rápido que las horas' : ''}.`;
       if (o.perShift) why += ' Comparado por turno promedio.';
-    } else if (!o.extraWhy) why = 'No hay un periodo previo con datos para explicar el cambio.';
+    } else if (!o.extraWhy && !o.skipVol) why = 'No hay un periodo previo con datos para explicar el cambio.';
     if (o.extraWhy) why = (why ? why + ' ' : '') + o.extraWhy;
-    const g = (o.vals || []).filter(x => x != null && isFinite(x)), hz = o.horizon || 4;
+    const g = (o.vals || []).filter(x => x != null && isFinite(x)), hz = o.horizon || 4, sig = o.sig, u = hasPlan ? '%' : '';
     let where, wl = 'info';
-    if (g.length >= 4) {
+    if (o.closedTxt) where = o.closedTxt;
+    else if (sig && sig.shift) {
+      const sh = sig.shift, dn = sh.dir === 'down';
+      where = `Cambio de nivel: ${dn ? 'bajó' : 'subió'} de ~${f1(sh.ma)}${u} a ~${f1(sh.mb)}${u} desde ${sh.lbl} (${sh.n2} ${o.perP}). Es un cambio reciente, no un deterioro lento: busca qué cambió ese ${o.per}. Si nada cambia, seguirá alrededor de ~${f1(sh.mb)}${u}.`;
+      wl = dn ? 'bad' : 'good';
+    } else if (g.length >= 4) {
       const lr = linreg(g), a = avg(g), up = lr.m > 0, rel = a ? Math.abs(lr.m) / Math.abs(a) * 100 : 0;
       const rc = pearson(g.map((_, i) => i), g);
-      if (rc != null && Math.abs(rc) < 0.45) { where = `Sin tendencia clara: oscila entre ${f1(Math.min(...g))} y ${f1(Math.max(...g))} (promedio ${f1(a)}${hasPlan ? '%' : ''}), así que no conviene proyectar.`; if (hasPlan && a < CFG.yellow) { wl = 'warn'; where += ' El promedio está bajo la meta.'; } }
-      else if (rel < 0.4) { where = `Tendencia estable alrededor de ${f1(a)}${hasPlan ? '%' : ''}.`; if (hasPlan && cur.pct < CFG.yellow) { wl = 'warn'; where += ' No se corrige sola: requiere acción.'; } }
-      else { where = `Tendencia ${up ? 'a la alza' : 'a la baja'} (${fSign(lr.m, f2)}${hasPlan ? ' pts' : ''} por ${o.per}); si sigue así, en ${hz} ${o.perP} estaría en ~${f1(lr.at(g.length - 1 + hz))}${hasPlan ? '%' : ''}.`; wl = up ? 'good' : 'bad'; }
+      const sr = sig && sig.real ? ` Señal real: ${sig.t}.` : (sig && !sig.few ? ' Es variación normal, no una señal.' : '');
+      if (rc != null && Math.abs(rc) < 0.45) {
+        where = sig && sig.real ? `Sin tendencia lineal (oscila entre ${f1(Math.min(...g))} y ${f1(Math.max(...g))}, promedio ${f1(a)}${u}), pero sí hay señal real: ${sig.t}.`
+          : `Sin tendencia clara: oscila entre ${f1(Math.min(...g))} y ${f1(Math.max(...g))} (promedio ${f1(a)}${u}), así que no conviene proyectar.${sr}`;
+        if (hasPlan && a < CFG.yellow) { wl = 'warn'; where += ' El promedio está bajo la meta.'; }
+      }
+      else if (rel < 0.4) { where = `Tendencia estable alrededor de ${f1(a)}${u}.${sr}`; if (hasPlan && cur.pct < CFG.yellow) { wl = 'warn'; where += ' No se corrige sola: requiere acción.'; } }
+      else { const pj = projRange(g, hz); where = `Tendencia ${up ? 'a la alza' : 'a la baja'} (${fSign(lr.m, f2)}${hasPlan ? ' pts' : ''} por ${o.per}); si sigue así, en ${hz} ${o.perP} estaría entre ~${f1(pj.lo)}${u} y ~${f1(pj.hi)}${u}${pj.capped ? ' (limitado a lo que se ha visto en el rango)' : ''}.${sr}`; wl = up ? 'good' : 'bad'; }
     } else where = `Faltan datos para proyectar: se necesitan al menos 4 ${o.perP} y hay ${g.length}.`;
-    if (o.dhPer != null && o.dhPer < -0.5) { where += ` Al ritmo actual se pierden ~${fInt(-o.dhPer * hz)} h en ${hz} ${o.perP}.`; wl = 'bad'; }
+    const noise = sig && !sig.real && !sig.few;
+    if (o.dhPer != null && o.dhPer < -0.5 && !noise && !o.closedTxt) { where += ` Al ritmo actual se pierden ~${fInt(-o.dhPer * hz)} h en ${hz} ${o.perP}.`; wl = 'bad'; }
     return [{ k: 'Cómo vamos', lvl: lv, t: how }, { k: 'Por qué', lvl: 'info', t: why }, { k: 'Hacia dónde', lvl: wl, t: where }];
   }
   function sum3Html(title, col, L) {
@@ -819,13 +911,215 @@
     const L = Object.values(allSnaps()).filter(s => s.wh === wh && s.span === span && s.start >= from && s.start <= to && !s.empty)
       .sort((a, b) => a.start < b.start ? -1 : 1).map(s => ({ s, a: aggSnaps([s], k) })).filter(x => x.a.n);
     if (!L.length) return null;
-    const cur = L[L.length - 1], prev = L.length > 1 ? L[L.length - 2] : null, partial = !cur.s.final;
-    const T = L.filter(x => x.s.final), hasPlan = cur.a.pct != null;
+    const T = L.filter(x => x.s.final), live = L[L.length - 1].s.final ? null : L[L.length - 1];
+    const cur = T.length ? T[T.length - 1] : L[L.length - 1], prev = T.length > 1 ? T[T.length - 2] : null, partial = !cur.s.final;
+    const hasPlan = cur.a.pct != null;
     const hz = span === 'M' ? 3 : span === 'W' ? 4 : span === 'D' ? 7 : 6;
-    const dhs = T.slice(-4).map(x => x.a.dhv).filter(x => x != null);
-    return explain3({ name: wh + ' · ' + pr.n, cur: cur.a, prev: prev && prev.a, prevLbl: prev ? pLabel(span, prev.s.start, true) : '', partial,
-      per: SPAN_N[span], perP: SPAN_P[span], vals: T.map(x => hasPlan ? x.a.pct : x.a.r), horizon: hz, dhPer: dhs.length ? avg(dhs) : null,
-      extraWhy: '' }).map((r, i) => i === 0 && partial ? Object.assign(r, { t: r.t.replace(/\.$/, '') + ' (periodo en curso).' }) : r);
+    const d = decide(wh, span, k, from, to);
+    const dhs = T.slice(-3).map(x => x.a.dhv).filter(x => x != null);
+    const L3 = explain3({ name: wh + ' · ' + pr.n + ' · ' + pLabel(span, cur.s.start, true) + (span === 'TD' || span === 'TN' ? ' (' + shiftWinTxt(cur.s.start, span[1]) + ')' : ''), cur: cur.a, prev: prev && prev.a, prevLbl: prev ? pLabel(span, prev.s.start, true) : '', partial,
+      per: SPAN_N[span], perP: SPAN_P[span], vals: T.map(x => hasPlan ? x.a.pct : x.a.r), horizon: hz,
+      dhPer: d && d.dhPer != null ? d.dhPer : (dhs.length ? avg(dhs) : null), sig: d && d.sig, extraWhy: '' });
+    if (partial) L3[0].t = L3[0].t.replace(/\.$/, '') + ' (periodo en curso).';
+    else if (live) L3[0].t += ` En curso (${pLabel(span, live.s.start, true)}${cutTxt(live.s).replace(/^ \(/, ', ').replace(/\)$/, '')}): ${live.a.pct != null ? f1(live.a.pct) + '%' : 'rate ' + f1(live.a.r)}, parcial; no entra en el análisis.`;
+    return withDecision(L3, d);
+  }
+
+  /* =====================================================================
+   *  DECISIÓN (v3.2): ¿es señal real? · ¿por qué? · ¿qué hacer? · prioridades
+   *  Línea base = promedio de los CFG.decBase periodos cerrados anteriores. HC con la duración real del turno.
+   * ===================================================================== */
+  const shLen = sh => { const w = SHIFT[sh]; return (w.e[0] * 60 + w.e[1] - w.s[0] * 60 - w.s[1]) / 60; };   // Day 12 h · Night 10.5 h
+  const hcLen = span => span === 'TD' ? shLen('D') : span === 'TN' ? shLen('N') : (shLen('D') + shLen('N')) / 2;
+  const hcTxt = (hrs, span) => `≈ ${f1(hrs / hcLen(span))} HC-turno ${span === 'TD' ? 'Day de ' + shLen('D') + ' h' : span === 'TN' ? 'Night de ' + shLen('N') + ' h' : 'de ' + hcLen('') + ' h'}`;
+  // procesos cuyo total incluye horas indirectas (regla 2)
+  const IND = {
+    TLC1: [{ k: 'toTot', ind: ['toSup', 'toDock', 'toLead', 'toPS'] }, { k: 'rcv', ind: ['rcvSup', 'ibPS', 'ibLead'] }, { k: 'sort', ind: ['sortSup'] }],
+    QYY7: [{ k: 'toTot', ind: ['toSup', 'toDock', 'toLead', 'toPS'] }],
+  };
+  function finSnaps(wh, span, from, to) {
+    return Object.values(allSnaps()).filter(s => s.wh === wh && s.span === span && s.final && !s.empty && (!from || s.start >= from) && (!to || s.start <= to))
+      .sort((a, b) => a.start < b.start ? -1 : 1);
+  }
+  // cambio de nivel: el corte que mejor separa "antes" y "después" (mín. 4 antes y 3 después), si es claro y sigue vigente
+  function levelShift(P) {
+    const n = P.length; if (n < 7) return null;
+    let best = null;
+    for (let k = 4; k <= n - 3; k++) {
+      const a = P.slice(0, k).map(p => p.v), b = P.slice(k).map(p => p.v), ma = avg(a), mb = avg(b), sa = stdev(a) || 0, sb = stdev(b) || 0;
+      const sp = Math.sqrt(((a.length - 1) * sa * sa + (b.length - 1) * sb * sb) / (n - 2));
+      if (!sp || !ma) continue;
+      const t = Math.abs(mb - ma) / (sp * Math.sqrt(1 / a.length + 1 / b.length));
+      if (!best || t > best.t) best = { k, t, ma, mb, from: P[k].s, n2: b.length };
+    }
+    if (!best || best.t < 2.5 || Math.abs(best.mb - best.ma) / Math.abs(best.ma) < 0.08) return null;
+    const last = P[n - 1].v; if (Math.abs(last - best.mb) > Math.abs(last - best.ma)) return null;
+    return Object.assign(best, { dir: best.mb < best.ma ? 'down' : 'up' });
+  }
+  // A · filtro: ¿el movimiento es real o es variación normal? (P = [{v, s}] con % to Plan, o rate si FCLM no tiene meta)
+  function signalOf(pts, hasPlan, span) {
+    const P = pts.filter(p => p.v != null && isFinite(p.v)), g = P.map(p => p.v), bad = [], good = [];
+    if (g.length < 4) return { real: false, dir: null, few: true, t: `faltan datos: hay ${g.length} periodos cerrados y se necesitan 4` };
+    const a = avg(g), last6 = g.slice(-6);
+    const sh = levelShift(P);
+    if (sh) { sh.lbl = pLabel(span, sh.from, true); (sh.dir === 'down' ? bad : good).push(`cambio de nivel desde ${sh.lbl} (de ~${f1(sh.ma)} a ~${f1(sh.mb)})`); }
+    if (hasPlan && g.slice(-3).every(v => v < 100)) bad.push('3 periodos seguidos bajo la meta');
+    if (g.length >= 6 && last6.every(v => v < a)) bad.push('6 periodos seguidos bajo su promedio');
+    if (g.length >= 6 && last6.every(v => v > a)) good.push('6 periodos seguidos arriba de su promedio');
+    const base = g.slice(0, -3);
+    if (base.length >= 3) { const ab = avg(base), sb = stdev(base); if (sb && g.slice(-3).filter(v => v < ab - 2 * sb).length >= 2) bad.push('2 de los últimos 3 muy abajo de lo normal (más de 2 desviaciones)'); }
+    const lr = linreg(g), rc = pearson(g.map((_, i) => i), g);
+    if (lr && a && Math.abs(lr.m) / Math.abs(a) * 100 >= 0.4 && rc != null && Math.abs(rc) >= 0.45) (lr.m < 0 ? bad : good).push(`tendencia sostenida a la ${lr.m < 0 ? 'baja' : 'alza'}`);
+    if (bad.length) return { real: true, dir: 'bad', t: bad.slice(0, 2).join('; '), all: bad, shift: sh && sh.dir === 'down' ? sh : null };
+    if (good.length) return { real: true, dir: 'good', t: good.slice(0, 2).join('; '), all: good, shift: sh && sh.dir === 'up' ? sh : null };
+    return { real: false, dir: null, t: 'variación normal' };
+  }
+  // regla 4 · cuadrante que arrastra: pérdida por turno de cada cuadrante contra el promedio de los demás
+  //   (en vista por turno solo se comparan cuadrantes de ese turno; el miércoles cuenta en Front y en Back)
+  function quadLoss(wh, k, span) {
+    const from = iso(addDays(today0(), -(CFG.shiftDays || 35))), Q = {}, N = {};
+    const shs = span === 'TD' ? ['D'] : span === 'TN' ? ['N'] : ['D', 'N'];
+    for (const sh of shs) for (const s of finSnaps(wh, 'T' + sh, from)) {
+      const o = s.p && s.p[k]; if (!o || !o.hp || o.dh == null) continue;
+      quadsOf(s.start, sh).forEach(q => { N[q] = (N[q] || 0) + 1; Q[q] = (Q[q] || 0) + (o.dh < 0 ? -o.dh : 0); });
+    }
+    const L = Object.keys(N).filter(q => N[q] >= 3).map(q => ({ q, per: Q[q] / N[q], lost: Q[q], n: N[q] }));
+    if (L.length < 2) return null;
+    const w = L.sort((a, b) => b.per - a.per)[0], oth = avg(L.slice(1).map(x => x.per));
+    if (w.per < 1 || w.per < oth * 1.5) return null;
+    return Object.assign(w, { oth, excess: w.per - oth, span: /Day/.test(w.q) ? 'TD' : 'TN' });
+  }
+  // ⚖ ritmo vs densidad (solo procesos con meta JPH del Function Rollup)
+  //   % to Plan ≈ ritmo (JPH ÷ meta JPH) × densidad (unidades por job ÷ las que asume la meta)
+  //   horas: mezcla = jobs ÷ meta JPH − Hrs@Plan · ritmo = horas FR − jobs ÷ meta JPH · otros = horas PPR − horas FR
+  function rdx(A, wh, k) {
+    const f = frOf(wh, k);
+    if (!f || f.kind !== 'JPH' || !f.plan || !A || !A.fh || !A.fj || !A.hp || !A.hpH) return null;
+    const jph = A.fj / A.fh, pace = jph / f.plan * 100, pct = A.hp / A.hpH * 100, need = A.fj / f.plan;
+    return { jph, meta: f.plan, pace, pct, dens: pct / pace * 100, densPts: pct - pace, mixH: need - A.hp, paceH: A.fh - need, othH: A.hpH - A.fh };
+  }
+  const rdxCls = r => r.pace < 95 && r.dens < 95 ? 'ambos' : r.pace < 95 ? 'ritmo' : r.dens < 95 ? 'mezcla' : 'ok';
+  const RDX_L = { ambos: 'ritmo y mezcla', ritmo: 'ritmo bajo', mezcla: 'mezcla', ok: 'en orden' };
+  const rdxIsMix = r => r && r.pace >= 97 && r.dens <= 95 && r.mixH > 0;
+  const hOf = (v, per) => `~${hh(Math.abs(v))} h ${per} ${v > 0 ? 'perdidas' : 'ganadas'}`;
+  const rdxTxt = (r, n, per) => `JPH ${f1(r.jph)} contra meta ${r.meta} (ritmo ${f1(r.pace)}%); la densidad ${r.densPts < 0 ? 'le quita' : 'le suma'} ~${f1(Math.abs(r.densPts))} pts (${f1(r.pct)}% to Plan): ${hOf(r.mixH / n, per)} por densidad y ${hOf(r.paceH / n, per)} por ritmo`;
+  // procesos de andén: la primera causa a revisar es la carga, no la gente
+  const DOCK = new Set(['toDock']);
+  const dockAct = q => `Revisar primero la carga${q ? ' en ' + q : ''}: llegada de tráileres, tiempo esperando unidad y programa de salidas. Si la carga está bien, revisar Rate por AA${q ? ' de ese cuadrante' : ''}.`;
+  // B · causas y acciones. Ventana reciente = últimos 3 periodos cerrados (riesgo y acción salen de la misma base);
+  //     línea base = los CFG.decBase cerrados anteriores. Máx. 2 acciones, en orden 1 → 6
+  function decide(wh, span, k, from, to) {
+    const pr = procOf(wh, k); if (!pr) return null;
+    const S = finSnaps(wh, span, from, to).filter(s => { const o = s.p && s.p[k]; return o && (o.v || o.h); });
+    if (!S.length) return null;
+    const A = S.map(s => aggSnaps([s], k)), hasPlan = A[A.length - 1].pct != null;
+    const sig = signalOf(S.map((s, i) => ({ v: hasPlan ? A[i].pct : A[i].r, s: s.start })), hasPlan, span);
+    const si = sig.shift ? S.findIndex(s => s.start === sig.shift.from) : -1;   // con cambio de nivel: después (máx. 7) vs antes del cambio
+    const nR = si > 0 ? Math.min(7, S.length - si) : Math.max(1, Math.min(3, S.length - 2)), RS = S.slice(-nR), RA = A.slice(-nR), C = aggSnaps(RS, k);
+    const dhs = RA.map(a => a.dhv).filter(x => x != null), l4 = A.slice(-4).map(a => a.pct).filter(x => x != null);
+    const n3 = Math.min(3, S.length), rp = S.slice(-nR).filter(s => { const r = rdx(aggSnaps([s], k), wh, k); return r && r.pace < 95; }).map(s => pLabel(span, s.start, true));
+    const out = { wh, k, pr, span, sig, acts: [], nR, nB: 0, recPct: C.pct, dhPer: dhs.length ? avg(dhs) : null, n3, rdx3: rdx(aggSnaps(S.slice(-n3), k), wh, k), rdxL: rdx(aggSnaps(S.slice(-1), k), wh, k), lastLbl: pLabel(span, S[S.length - 1].start, true), rpLow: rp,
+      negR: RA.filter(a => a.dhv != null && a.dhv < 0).length, pos: RA.every(a => a.dhv != null && a.dhv > 0),
+      high: hasPlan && l4.length >= 3 && avg(l4) >= (CFG.highPct || 120) ? avg(l4) : null };
+    if (!sig.real || sig.dir !== 'bad' || S.length < 2) return out;
+    const prevS = (si > 0 ? S.slice(0, si) : S.slice(0, -nR)).slice(-(CFG.decBase || 4)), B = aggSnaps(prevS, k); out.nB = prevS.length;
+    const per = 'por ' + SPAN_N[span], R = [], n = C.n || 1, nb = B.n || 1;
+    const r3 = out.rdx3; let mix = false;
+    // 1 · ritmo vs densidad con la meta JPH (últimos 3 cerrados): ¿es mezcla o es la gente?
+    if (r3) {
+      const lowTxt = rp.length ? `; en la ventana hubo ritmo bajo en ${rp.join(', ')}` : '';
+      if (rdxIsMix(r3)) { mix = true; R.push({ n: 1, mix: true, cause: `últimos ${n3}: ${rdxTxt(r3, n3, per)} → la gente va en ritmo, lo que baja es la densidad${lowTxt}`,
+        act: 'Es por mezcla, no por desempeño: escalarlo al plan o pedir ajustar la meta; no mover gente por esto.', hrs: r3.mixH / n3, per }); }
+      else if (r3.pace < 95 && r3.paceH > 0) R.push({ n: 1, cause: `últimos ${n3}: ${rdxTxt(r3, n3, per)}`,
+        act: `Ritmo bajo (JPH al ${f1(r3.pace)}% de la meta): revisar flujo, paros y tiempo muerto (Time on Task)${r3.dens <= 95 ? '; la parte de densidad se escala al plan' : ''}.`, hrs: r3.paceH / n3, per });
+    }
+    // 2 · horas indirectas (Support / PS / Lead / Dock) sobre el total
+    const ind = (IND[wh] || []).find(x => x.k === k);
+    if (ind) {
+      const share = ss => { const t = sum(ss.map(s => (s.p[k] && s.p[k].h) || 0)), i = sum(ss.map(s => sum(ind.ind.map(j => (s.p[j] && s.p[j].h) || 0)))); const d = i <= t ? t : t + i; return d ? { p: i / d * 100, t: d } : null; };
+      const sc = share(RS), sb = share(prevS);
+      if (sc && sb && sc.p - sb.p >= (CFG.indPts || 3)) R.push({ n: 2, cause: `las horas indirectas (${ind.ind.map(j => { const p = procOf(wh, j); return p ? p.n.replace(/^(TO|IB|Transfer Out|RC Sort)\s*/, '') : j; }).join(', ')}) subieron de ${f1(sb.p)}% a ${f1(sc.p)}% del total`,
+        act: 'Revisar la asignación de Support / PS / Lead en el proceso.', hrs: (sc.p - sb.p) / 100 * sc.t / RS.length, per });
+    }
+    // 3 · plantilla vs volumen (en procesos con meta JPH ya lo cubre el ritmo)
+    const dv = pcg(C.v / n, B.v / nb), dh = pcg(C.h / n, B.h / nb), dr = pcg(C.r, B.r);
+    if (!r3 && dv != null && dh != null && dr != null && dv <= -5 && dh > dv / 2 && dr <= -2)
+      R.push({ n: 3, cause: `el volumen bajó ${sgp(dv)} y las horas solo ${sgp(dh)}`, act: 'Ajustar plantilla o dar VTO en días de bajo volumen.', hrs: B.r ? Math.max(0, C.h / n - C.v / n / B.r) : null, per });
+    // 4 · cuadrante que arrastra
+    const qd = quadLoss(wh, k, span);
+    if (qd) R.push({ n: 4, cause: `${qd.q} pierde ~${f1(qd.per)} h por turno contra ~${f1(qd.oth)} h de los demás cuadrantes (últimos ${CFG.shiftDays || 35} días)`,
+      act: DOCK.has(k) ? dockAct(qd.q) : `Enfocar el coaching en ${qd.q}; revisar Rate por AA de ese cuadrante.`, hrs: qd.excess, per: `por turno de ${qd.q}`, hcSpan: qd.span });
+    // 5 · saturación
+    if (A.length >= 6) {
+      const c = pearson(A.map(a => a.v), A.map(a => hasPlan ? a.pct : a.r));
+      if (c != null && c <= -0.55) {
+        const top = A.map((_, i) => i).sort((i, j) => A[j].v - A[i].v).slice(0, Math.max(2, Math.round(A.length / 3)));
+        const lost = avg(top.map(i => A[i].dhv != null && A[i].dhv < 0 ? -A[i].dhv : 0));
+        R.push({ n: 5, cause: `cuando sube el volumen baja la productividad (correlación ${f2(c)})`, act: 'Saturación: reforzar gente o equipo en los días pico.', hrs: lost || null, per: 'por periodo pico' });
+      }
+    }
+    // 6 · sin causa clara
+    if (!R.length) R.push({ n: 6, cause: r3 ? 'ni el ritmo (JPH) ni la densidad explican la caída: revisar las horas del proceso en el PPR' : 'no se explica por volumen, horas indirectas ni mezcla', act: DOCK.has(k) ? dockAct('') : 'Revisar en piso qué cambió (equipo, carga, ausentismo, layout).',
+      hrs: out.dhPer != null && out.dhPer < 0 ? -out.dhPer : null, per });
+    out.acts = R.slice(0, 2);
+    out.mixOnly = mix && out.acts.every(a => a.mix);
+    return out;
+  }
+  const hh = v => v < 10 ? f1(v) : fInt(v);
+  const actTxt = (a, span) => a.act + (a.hrs != null && a.hrs >= 0.5 ? ` Vale ~${hh(a.hrs)} h ${a.per} (${hcTxt(a.hrs, a.hcSpan || span)}).` : '');
+  const highTxt = d => d.high != null ? ` Ojo: lleva ~${f1(d.high)}% promedio en los últimos 4; un nivel tan alto suele indicar meta baja u horas cargadas a otro proceso (ej. Support). Revisar la meta antes de presentarlo como logro; las horas de más se pueden prestar a un proceso corto de gente.` : '';
+  function doRow(d) {
+    const r3 = d.rdx3, perN = 'por ' + SPAN_N[d.span];
+    if (!d.sig.real && !rdxIsMix(r3) && rdxIsMix(d.rdxL) && d.rdxL.mixH >= 1) return { k: 'Qué hacer', lvl: 'warn', t: `Sin señal en el % todavía, pero ${d.lastLbl} fue mezcla: la gente en ritmo (${f1(d.rdxL.pace)}%) y la densidad le quitó ~${f1(-d.rdxL.densPts)} pts (${hOf(d.rdxL.mixH, '')}). No mover gente; si se repite, escalarlo al plan.`.replace('h  perdidas', 'h perdidas') + highTxt(d) };
+    if (!d.sig.real && rdxIsMix(r3) && r3.mixH / d.n3 >= 1) return { k: 'Qué hacer', lvl: 'warn', t: `Sin señal en el % (variación normal), pero la densidad le quita ~${f1(-r3.densPts)} pts con la gente en ritmo (${f1(r3.pace)}%): ${hOf(r3.mixH / d.n3, perN)} por mezcla. No mover gente; documentarlo y escalarlo al plan si se repite.` + highTxt(d) };
+    if (!d.sig.real) return { k: 'Qué hacer', lvl: d.high != null ? 'warn' : 'info', t: (d.sig.few ? `Todavía no: ${d.sig.t}.` : 'Variación normal: no actúes todavía; seguir monitoreando.') + highTxt(d) };
+    if (d.sig.dir === 'good') return { k: 'Qué hacer', lvl: d.high != null ? 'warn' : 'good', t: `Mejora real (${d.sig.t}): documentar qué se hizo y mantenerlo.` + highTxt(d) };
+    return { k: 'Qué hacer', lvl: 'bad', t: d.acts.map((a, i) => (d.acts.length > 1 ? (i + 1) + ') ' : '') + actTxt(a, d.span)).join(' ') };
+  }
+  // agrega las causas al "Por qué" y la 4a línea "Qué hacer"
+  function withDecision(L3, d) {
+    if (!L3 || !d) return L3;
+    if (d.rdx3) {
+      const oth = d.acts.filter(a => a.n !== 1).map(a => a.cause);
+      L3[1].t = `Últimos ${d.n3} ${SPAN_P[d.span]} cerrados: ${rdxTxt(d.rdx3, d.n3, 'por ' + SPAN_N[d.span])} → ${RDX_L[rdxCls(d.rdx3)]}.${d.rdxL && d.n3 > 1 && rdxCls(d.rdxL) !== rdxCls(d.rdx3) ? ` Último (${d.lastLbl}): ritmo ${f1(d.rdxL.pace)}% · densidad ${fSign(d.rdxL.densPts)} pts → ${RDX_L[rdxCls(d.rdxL)]}.` : ''}${d.rpLow.length ? ` Ritmo bajo (JPH < 95% de la meta) en: ${d.rpLow.join(', ')}.` : ''}${oth.length ? ` Además: ${oth.join('; ')}.` : ''}`;
+      L3.push(doRow(d));
+      return L3;
+    }
+    if (d.acts.length) L3[1].t = (L3[1].t ? L3[1].t.replace(/\.?$/, '.') + ' ' : '') + `${d.sig.shift ? 'Desde el cambio (' + d.nR + ' ' + SPAN_P[d.span] + ') contra los ' + d.nB + ' anteriores' : (d.nR > 1 ? 'Últimos ' + d.nR + ' ' + SPAN_P[d.span] : 'Último ' + SPAN_N[d.span]) + ' contra el promedio de los ' + d.nB + ' anteriores'}: ${d.acts.map(a => a.cause).join('; ')}.`;
+    L3.push(doRow(d));
+    return L3;
+  }
+  // C · 🎯 Prioridades por turno: señal real a la baja + horas perdidas en 2 de los últimos 3 periodos (orden: horas en riesgo)
+  //     💪 Dónde sobran horas: ganando horas en los últimos 3 cerrados y ≥105% de la meta
+  const INDK = new Set(['sortSup', 'toSup', 'toLead', 'toPS', 'rcvSup', 'ibPS', 'ibLead']);   // indirectos: no "sobra" gente aunque vayan arriba de su meta
+  const hzOf = sp => sp === 'M' ? 3 : sp === 'W' ? 4 : sp === 'D' ? 7 : 6;
+  const spTag = sp => sp === 'TD' ? ' ☀ Día' : sp === 'TN' ? ' 🌙 Noche' : sp === 'TX' ? ' ⏸ Fuera de turno' : '';
+  function priorities(nodes, spans, from, to) {
+    const loss = [], gain = [];
+    for (const sp of [].concat(spans)) for (const wh of nodes) {
+      if (!NODES[wh]) continue;
+      for (const pr of NODES[wh].procs) {
+        if (pr.rc || pr.k === 'da') continue;   // totales del sitio: ya incluyen a los demás procesos
+        const d = decide(wh, sp, pr.k, from, to); if (!d || d.dhPer == null) continue;
+        const hz = hzOf(sp), bad = d.sig.real && d.sig.dir === 'bad';
+        if (bad && d.negR * 2 >= d.nR && d.dhPer < 0) loss.push(Object.assign(d, { risk: -d.dhPer * hz, hz }));
+        else if (!bad && !INDK.has(pr.k) && d.pos && d.dhPer > 0 && d.recPct != null && d.recPct >= 105) gain.push(Object.assign(d, { hz }));
+      }
+    }
+    return { loss: loss.sort((a, b) => b.risk - a.risk).slice(0, 3), gain: gain.sort((a, b) => b.dhPer - a.dhPer).slice(0, 2) };
+  }
+  const prioName = d => `${d.wh} · ${d.pr.n}${spTag(d.span)}`;
+  const prioTxt = d => `Se pierden ~${hh(-d.dhPer)} h por ${SPAN_N[d.span]} → ~${fInt(d.risk)} h en ${d.hz} ${SPAN_P[d.span]} (${hcTxt(d.risk, d.span)}) · ${d.sig.t}.${d.mixOnly ? ' Por mezcla: se corrige en el plan o la meta, no en piso.' : ''} Qué hacer: ${d.acts.map((a, i) => (d.acts.length > 1 ? (i + 1) + ') ' : '') + actTxt(a, d.span)).join(' ')}`;
+  const gainTxt = d => `Gana ~${hh(d.dhPer)} h por ${SPAN_N[d.span]} (${hcTxt(d.dhPer, d.span)}) · ${f1(d.recPct)}% de la meta en los últimos ${d.nR}. Puede prestar gente a un proceso del mismo turno que esté corto de gente (no a uno con mezcla o plantilla de más).${d.high != null ? ' Lleva ~' + f1(d.high) + '% promedio: revisar si la meta está baja.' : ''}`;
+  function prioHtml(PR, spans) {
+    spans = [].concat(spans);
+    const ttl = spans.length > 1 ? 'Día y Noche' : ({ M: 'mensual', W: 'semanal', D: 'diaria' }[spans[0]] || 'por turno' + spTag(spans[0]));
+    const col = PR.loss.length ? LV.bad : LV.good;
+    const row = (d, i, c, t) => `<div class="fct-s3r" data-pk="${esc(d.k)}" style="cursor:pointer" title="Clic para agregar el proceso a las gráficas"><b>${i + 1}. ${esc(d.wh)}<br>${esc(d.pr.n)}${esc(spTag(d.span))}</b><span><i style="background:${c}"></i>${esc(t)}</span></div>`;
+    return `<div class="fct-s3 fct-prio" style="border-left-color:${col};margin-bottom:10px"><div class="fct-insh" style="color:${col}">🎯 Prioridades · ${ttl}</div>${PR.loss.length
+      ? PR.loss.map((d, i) => row(d, i, LV.bad, prioTxt(d))).join('')
+      : `<div class="fct-s3r"><b>Sin urgencias</b><span><i style="background:${LV.good}"></i>Ningún proceso tiene una pérdida real y sostenida en el rango: no hay que actuar.</span></div>`}
+      ${PR.gain.length ? `<div class="fct-insh" style="color:${LV.good};margin-top:6px">💪 Dónde sobran horas</div>${PR.gain.map((d, i) => row(d, i, LV.good, gainTxt(d))).join('')}` : ''}</div>`;
   }
 
   const GLOSARIO = [
@@ -849,6 +1143,25 @@
     ['Break ☕', 'Paro programado (se edita en Ajustes). Si la producción se detiene en ese horario (± tolerancia) es un paro justificado: no cuenta en la proyección ni dispara alertas.'],
     ['Paro ⚠', 'La producción de un proceso casi en cero por 30 min o más fuera de break. Se detecta consultando a FCLM bloques de 15 min de las horas sospechosas, y sí genera alerta.'],
     ['% sin break', 'El % de la hora sin el tiempo parado: dice si el resto de la hora se trabajó a buen ritmo.'],
+    ['Señal real', 'Un movimiento que no es casualidad: 3 periodos seguidos bajo la meta, 6 seguidos del mismo lado de su promedio, 2 de los últimos 3 a más de 2 desviaciones abajo, o una tendencia sostenida. Si no hay señal, el script dice "variación normal: no actúes todavía".'],
+    ['Línea base', 'Promedio de los 4 periodos cerrados anteriores a la ventana reciente (últimos 3 cerrados; si hubo cambio de nivel, los periodos desde el cambio contra los 4 de antes). Contra ella se buscan las causas (densidad, horas indirectas, volumen vs horas).'],
+    ['⚖ Ritmo', 'JPH real ÷ meta JPH (Ajustes). Dice si la gente trabaja al paso esperado, sin importar cuántas unidades trae cada job.'],
+    ['⚖ Densidad (pts)', 'Puntos que la mezcla quita (−) o suma (+) al % to Plan: % to Plan − ritmo. Si el ritmo está en meta y la densidad quita puntos, es mezcla: no se corrige con gente.'],
+    ['Horas por densidad / por ritmo', 'Separa las horas ganadas o perdidas: por densidad = jobs ÷ meta JPH − Hrs @ Plan; por ritmo = horas − jobs ÷ meta JPH.'],
+    ['No realista (En vivo)', 'Para cerrar en meta se necesita más de 10 pts arriba de lo normal del cuadrante y el ritmo (JPH) está bajo: no se recupera con esfuerzo.'],
+    ['Depende de la carga (En vivo)', 'La gente va en ritmo (JPH ≥ 95% de la meta): cerrar en meta depende de la densidad de lo que llegue. Se muestra qué densidad haría falta contra la que trae hoy.'],
+    ['⚡ Hora atípica alta', 'Hora más de 50 pts arriba de lo normal del cuadrante. Sí cuenta en el cálculo, pero conviene revisarla en FCLM (horas que faltan por cargar o gente en otra función) y se muestra el cierre sin ella.'],
+    ['Cierre preliminar', 'Con menos de 3 horas cerradas confiables el cierre estimado todavía puede cambiar mucho.'],
+    ['Cambio de nivel', 'El proceso pasó de un nivel a otro en una fecha (ej. de ~104% a ~71% desde el 15-dic). No es un deterioro lento: hay que buscar qué cambió ese día.'],
+    ['Mezcla confirmada', 'Bajan las unidades por job pero los jobs por hora se mantienen: la gente trabaja igual, cambió el tipo de carga. Se escala al plan o a la meta; no se mueve gente.'],
+    ['Meta baja', 'Un proceso que promedia ≥120% en los últimos 4 periodos. Suele indicar meta desactualizada u horas cargadas a otro proceso (ej. Support).'],
+    ['💪 Dónde sobran horas', 'Procesos que ganan horas en los últimos 3 periodos cerrados y van ≥105%: de ahí se puede prestar gente a un proceso del mismo turno que esté corto de gente.'],
+    ['Qué hacer', 'Acción sugerida (máx. 2) con las horas que vale y su equivalente en HC. Solo aparece cuando hay señal real a la baja.'],
+    ['HC equivalente', 'Horas ÷ duración real del turno: Day 12 h, Night 10.5 h; en vistas mensual/semanal/diaria se usa el promedio (11.25 h).'],
+    ['🎯 Prioridades', 'Los 3 procesos (por turno con "Día vs Noche") con señal real a la baja y horas perdidas en 2 de los últimos 3 periodos, ordenados por las horas que se perderían si nada cambia. Riesgo y acción usan la misma base: el promedio de los últimos 3 cerrados.'],
+    ['📣 Horas por densidad (Planeación)', 'Suma turno por turno de jobs ÷ meta JPH − Hrs @ Plan: las horas que la carga pidió de más porque trae menos unidades por job de lo que asume la meta. HC por turno = esas horas ÷ turnos ÷ duración del turno.'],
+    ['📣 Meta de rate con la carga real', 'Meta JPH × unidades por job reales. Es el rate que pediría la meta si reflejara la densidad de la carga de esa semana; sirve para discutir el plan, no es una meta oficial.'],
+    ['📣 Metas a revisar', 'Procesos que van ≥ 120% (o lo que diga "meta baja" en Ajustes) en la semana y en promedio con las semanas anteriores (mín. 3 semanas y 20 h en la semana). Si la meta está baja, el plan asigna gente de más; antes de cambiarla, revisar que las horas estén bien cargadas (ej. Support).'],
     ['Cierre estimado', 'Cómo cerraría el turno si sigue al ritmo de las últimas 3 horas confiables. Ya descuenta los breaks que faltan.'],
   ];
 
@@ -866,11 +1179,11 @@
   const LV = { good: '#30d158', warn: '#ff9f0a', bad: '#ff453a', info: '#64d2ff' };
   const PALETTE = ['#0a84ff', '#ff9f0a', '#30d158', '#bf5af2', '#ff375f', '#64d2ff', '#ffd60a', '#ac8e68', '#5e5ce6', '#ff6961', '#66d4cf', '#d1d1d6'];
   const semColor = v => v == null ? '#636366' : v >= CFG.green ? '#30d158' : v >= CFG.yellow ? '#ff9f0a' : '#ff453a';
-  const VIEWS = [['fct-trends', '📈 Tendencias'], ['fct-focus', '🔎 Enfoque'], ['fct-plan', '📋 Plan semanal'], ['fct-live', '🔴 En vivo'], ['fct-aa', '👤 Rate por AA']];
+  const VIEWS = [['fct-trends', '📈 Tendencias'], ['fct-focus', '🔎 Enfoque'], ['fct-plan', '📋 Plan semanal'], ['fct-live', '🔴 En vivo'], ['fct-pln', '📣 Planeación'], ['fct-aa', '👤 Rate por AA']];
   function switchView(id) {
     VIEWS.forEach(v => { const e = document.getElementById(v[0]); if (e && v[0] !== id) e.style.display = 'none'; });
     if (id !== 'fct-aa') GS.set('lastView', id);
-    ({ 'fct-trends': openTrends, 'fct-focus': openFocus, 'fct-plan': openPlan, 'fct-live': openLive, 'fct-aa': openAAReport })[id]();
+    ({ 'fct-trends': openTrends, 'fct-focus': openFocus, 'fct-plan': openPlan, 'fct-live': openLive, 'fct-pln': openPln, 'fct-aa': openAAReport })[id]();
     if (typeof updFab === 'function') updFab();
   }
   function modal(id, title) {
@@ -919,6 +1232,19 @@
     renderTrends();
     // inicio sin configurar nada: si no hay histórico, se descarga solo
     if (!Object.keys(allSnaps()).length && !SYNC.running) sync();
+    else if (!SYNC.running) { const j = staleLiveJobs(); if (j.length) sync({ jobs: j }); }
+  }
+  function staleLiveJobs() {
+    const now = Date.now(), t = today0(), jobs = [], old = s => !s || (!s.final && now - (s.ts || 0) > 15 * 60e3);
+    for (const wh of CFG.nodes) {
+      if (!NODES[wh]) continue;
+      if (CFG.shiftDays > 0) for (const d of [iso(addDays(t, -1)), iso(t)]) for (const sh of ['D', 'N']) {
+        const { st, en } = shiftWin(d, sh); if (st.getTime() > now || en.getTime() + 2 * 3600e3 < now) continue;
+        if (old(GS.get(skey(wh, 'T' + sh, d)))) jobs.push({ wh, span: 'T' + sh, start: d, r: 0 });
+      }
+      const sd = GS.get(skey(wh, 'D', iso(t))); if (sd && old(sd)) jobs.push({ wh, span: 'D', start: iso(t), r: 0 });
+    }
+    return jobs;
   }
   function selList() {
     const nodes = ST.node === 'AMB' ? CFG.nodes : [ST.node]; const out = [];
@@ -929,8 +1255,9 @@
   function refreshView(sel, mode, o) {
     o = o || {};
     const spans = mode === 'ALL' ? [ST.span] : mode === 'DN' ? ['TD', 'TN'] : ['T' + mode], nodes = [...new Set(sel.map(s => s.wh))];
+    o = Object.assign({ need: [...new Set(sel.map(s => s.k))] }, o);
     let jobs = rangeJobs(nodes, spans, ST.from, ST.to, o);
-    if (!jobs.length && !o.retryEmpty) jobs = rangeJobs(nodes, spans, ST.from, ST.to, { force: true });
+    if (!jobs.length && !o.retryEmpty) jobs = rangeJobs(nodes, spans, ST.from, ST.to, { force: true, need: o.need });
     if (!jobs.length) { toast('No hay periodos para descargar con esos filtros.'); return; }
     if (jobs.length > 400 && !confirm(`Se van a descargar ${jobs.length} reportes. ¿Continuar?`)) return;
     sync({ jobs });
@@ -1026,6 +1353,22 @@
       box.style.display = o ? '' : 'none'; b.classList.toggle('on', o); b.innerHTML = insLabel(o, +b.dataset.bad);
       if (o) { if (onOpen) onOpen(); setTimeout(() => box.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30); }
     };
+  }
+  function rdxRows(x) {
+    const f = frOf(x.s.wh, x.s.k); if (!f || f.kind !== 'JPH' || !f.plan) return null;
+    const S = allSnaps();
+    const rows = x.d.map(pt => { const sn = S[skey(x.s.wh, x.span, pt.start)]; const r = sn && !sn.empty ? rdx(aggSnaps([sn], x.s.k), x.s.wh, x.s.k) : null; return r ? { st: pt.start, r, fin: sn.final, sn } : null; }).filter(Boolean).slice(-10);
+    if (!rows.length) return null;
+    const fin = rows.filter(z => z.fin).slice(-3), r3 = fin.length ? rdx(aggSnaps(fin.map(z => z.sn), x.s.k), x.s.wh, x.s.k) : null;
+    return { f, rows, r3, n3: fin.length };
+  }
+  const rdxHead = R => R.r3 ? `últimos ${R.n3} cerrados: ritmo ${f1(R.r3.pace)}% · densidad ${fSign(R.r3.densPts)} pts → ${RDX_L[rdxCls(R.r3)]}` : 'sin periodos cerrados';
+  function rdxBlock(x) {
+    const R = rdxRows(x); if (!R) return '';
+    const C = { ambos: LV.bad, ritmo: LV.bad, mezcla: LV.warn, ok: LV.good };
+    return `<details class="fct-hd2"><summary>⚖ Ritmo vs densidad · ${esc(nm(x))} <span class="fct-mut">(${esc(rdxHead(R))})</span></summary><div class="fct-tw"><table class="fct-tbl"><thead><tr><th>Periodo</th><th>JPH</th><th>Ritmo (vs ${R.f.plan})</th><th>% to Plan</th><th>Densidad</th><th>h por densidad</th><th>h por ritmo</th><th>Lectura</th></tr></thead><tbody>
+      ${R.rows.map(z => { const c = rdxCls(z.r); return `<tr><td>${esc(pLabel(x.span, z.st, true))}${z.fin ? '' : '*'}</td><td>${f1(z.r.jph)}</td><td style="color:${semColor(z.r.pace)}">${f1(z.r.pace)}%</td><td style="color:${semColor(z.r.pct)}">${f1(z.r.pct)}%</td><td style="color:${z.r.densPts < -5 ? LV.warn : z.r.densPts > 5 ? LV.good : '#d1d1d6'}">${fSign(z.r.densPts)} pts</td><td>${fSign(-z.r.mixH)}</td><td>${fSign(-z.r.paceH)}</td><td style="color:${C[c]}">${RDX_L[c]}</td></tr>`; }).join('')}</tbody></table></div>
+      <div class="fct-note">Ritmo = JPH ÷ meta JPH (${R.f.plan}, se cambia en Ajustes). Densidad = puntos que la mezcla quita (−) o suma (+) al % to Plan. Horas: + ganadas, − perdidas. El % sale del PPR y el JPH del Function Rollup: puede haber una diferencia pequeña entre los dos.</div></details>`;
   }
   const insItems = items => items.map(t => `<div class="fct-in"><i style="background:${LV[t.lvl]}"></i>${esc(t.t)}</div>`).join('');
 
@@ -1135,8 +1478,18 @@
       if (!s || (s.empty && !s.old)) missing.push((nodes.length > 1 ? wh + ' ' : '') + pLabel(sp === 'TD' || sp === 'TN' ? 'D' : sp, st0, true) + (sp === 'TN' ? ' 🌙' : sp === 'TD' && mode === 'DN' ? ' ☀' : ''));
     }
     const missTxt = missing.length && !SYNC.running ? `<div class="fct-warn">⚠ FCLM no devolvió datos de: <b>${esc(missing.slice(0, 8).join(', '))}</b>${missing.length > 8 ? ' y ' + (missing.length - 8) + ' más' : ''}. Se reintentan solos; <a href="#" id="fct-retry">reintentar ahora</a>.</div>` : '';
+    // v3.9: periodos guardados pero sin renglones del proceso (antes se veían como huecos sin explicación)
+    const noRows = [];
+    if (mode === 'ALL') SER.forEach(x => x.d.forEach(p => { if (!p.empty && !p.has && !(x.s.pr && x.s.pr.rc && p.val != null)) noRows.push({ x, p }); }));
+    const noRowLbl = [...new Set(noRows.map(z => z.p.label))];
+    const noRowTried = noRows.length && noRows.every(z => z.p.sv === VER);
+    const noRowTxt = noRows.length && !SYNC.running ? `<div class="fct-warn">⚠ ${esc([...new Set(noRows.map(z => z.x.s.pr.n))].join(' / '))}: el reporte de FCLM de <b>${esc(noRowLbl.slice(0, 8).join(', '))}</b>${noRowLbl.length > 8 ? ' y ' + (noRowLbl.length - 8) + ' más' : ''} quedó guardado sin renglones de ese proceso, por eso la gráfica no tiene punto ahí.
+        ${noRowTried ? ' Ya se volvió a pedir con esta versión y FCLM lo sigue mandando sin ese proceso; si los días de ese mes están descargados, el mes se arma con ellos (Ajustes → días hacia atrás).' : ''} <a href="#" id="fct-redo">Volver a descargar esos ${SPAN_P[ST.span]}</a>.</div>` : '';
     const fin = st => SER.every(x => { const p = x.d.find(q => q.start === st); return !p || p.final; });
     const labels = starts.map(st => pLabel(ST.span, st, true) + (fin(st) ? '' : '*'));
+    const winOf = st => mode === 'ALL' ? '' : mode === 'DN' ? ` · ☀ ${shiftWinTxt(st, 'D')} · 🌙 ${shiftWinTxt(st, 'N')}` : ` · ${SHIFT_TAG[mode].trim()} ${shiftWinTxt(st, mode)}`;
+    const ttTitle = items => items.length ? labels[items[0].dataIndex] + winOf(starts[items[0].dataIndex]) : '';
+    const ttCut = c => { const x = c.dataset.fx; const p = x && x.mp[starts[c.dataIndex]]; return x ? cutTxt(p) + (p && p.dd ? ' (armado con ' + p.dd + ' días)' : '') : ''; };
     const pm = ST.metric === 'jph' || ST.metric === 'jphPct' ? 'jphPct' : 'pct';
     SER.forEach(x => {
       const mp = {}; x.d.forEach(p => { mp[p.start] = p; }); x.mp = mp;
@@ -1164,7 +1517,7 @@
     }).join('');
 
     // tabla (estilo v1)
-    const tbl = `<div class="fct-tw"><table class="fct-tbl"><thead><tr><th>Proceso · ${esc(M.n)}</th>${labels.map(l => `<th>${esc(l)}</th>`).join('')}<th class="sep">Promedio</th><th>Mejor</th><th>Peor</th><th>Δ vs ant.</th><th>Pendiente / ${SPAN_N[ST.span]}</th><th>Tendencia</th></tr></thead><tbody>
+    const tbl = `<div class="fct-tw"><table class="fct-tbl"><thead><tr><th>Proceso · ${esc(M.n)}</th>${labels.map((l, i) => `<th title="${esc(winOf(starts[i]).replace(/^ · /, ''))}">${esc(l)}</th>`).join('')}<th class="sep">Promedio</th><th>Mejor</th><th>Peor</th><th>Δ vs ant.</th><th>Pendiente / ${SPAN_N[ST.span]}</th><th>Tendencia</th></tr></thead><tbody>
       ${SER.map(x => {
         const g = x.vals.filter(v => v != null);
         const cells = x.vals.map((v, i) => { const pc = x.pct[i]; const c = v == null ? '#48484a' : isPctM(ST.metric) ? semColor(v) : (pc != null ? semColor(pc) : '#f5f5f7'); return `<td style="color:${c}" title="${pc != null ? '% to Plan ' + f1(pc) + '%' : ''}">${M.f(v)}</td>`; }).join('');
@@ -1200,20 +1553,29 @@
         <div class="fct-note" style="margin-top:8px">¿Algún término no queda claro? <a href="#" id="fct-glo">Ver glosario</a></div></div>`;
 
     const s3 = SER.slice(0, 8).map(x => { const L = summary3Series(x.s.wh, x.span, x.s.k, ST.from, ST.to); return L ? sum3Html(nm(x), x.col, L) : ''; }).join('');
+    const rdxHtml = SER.slice(0, 8).map(rdxBlock).join('');
     const c2title = mode === 'DN' ? 'Promedio por cuadrante (Front Day · Front Night · Back Day · Back Night)'
       : `${pm === 'jphPct' ? 'JPH/UPH % vs meta' : '% to Plan'} · semáforo (≥${CFG.green}% verde · ≥${CFG.yellow}% amarillo)`;
-    main.innerHTML = `${missTxt}<div class="fct-kpis">${kpis}</div>
+    const prSpans = mode === 'DN' ? ['TD', 'TN'] : mode === 'ALL' ? [ST.span] : ['T' + mode];
+    main.innerHTML = `${missTxt}${noRowTxt}${prioHtml(priorities(nodes, prSpans, ST.from, ST.to), prSpans)}<div class="fct-kpis">${kpis}</div>
       <div class="fct-grid2">
         <div class="fct-card"><div class="fct-sec">${esc(M.n)} · ${mode === 'ALL' ? { M: 'Mensual', W: 'Semanal', D: 'Diaria' }[ST.span] : 'por turno'}</div><div class="fct-cv"><canvas id="fct-c1"></canvas></div></div>
         <div class="fct-card"><div class="fct-sec">${c2title}</div><div class="fct-cv"><canvas id="fct-c2"></canvas></div></div>
       </div>
       ${s3 ? `<div class="fct-s3g">${s3}</div>${SER.length > 8 ? '<div class="fct-note">Resumen corto de los primeros 8; el detalle de todos está abajo.</div>' : ''}` : ''}
-      ${tbl}
+      ${rdxHtml}${tbl}
       ${starts.some(st => !fin(st)) ? '<div class="fct-note">* Periodo en curso (dato parcial, se actualiza en cada sincronización).</div>' : ''}
+      ${SER.some(x => x.d.some(p => p.dd)) ? '<div class="fct-note">Algunos meses se armaron sumando sus días cerrados porque el reporte mensual de FCLM no traía ese proceso (pasa el mouse sobre el punto para verlo).</div>' : ''}
       ${insButton('fct-insbox', !!ST.insOpen, nBad)}
       ${insBox}`;
     const gl = main.querySelector('#fct-glo'); if (gl) gl.onclick = e => { e.preventDefault(); openGlossary(); };
+    main.querySelectorAll('.fct-prio [data-pk]').forEach(r => r.onclick = () => { const k = r.dataset.pk; if (!ST.sel.includes(k)) { ST.sel.push(k); if (ST.sel.length > 10) ST.sel.shift(); saveUI(); renderTrends(); } });
     const rt = main.querySelector('#fct-retry'); if (rt) rt.onclick = e => { e.preventDefault(); refreshView(sel, mode, { retryEmpty: true }); };
+    const rd = main.querySelector('#fct-redo'); if (rd) rd.onclick = e => {
+      e.preventDefault();
+      const jobs = [...new Map(noRows.map(z => [z.x.s.wh + '|' + z.p.start, { wh: z.x.s.wh, span: ST.span, start: z.p.start, r: 0 }])).values()];
+      if (jobs.length) sync({ jobs });
+    };
 
     const C = getChart();
     if (!C) { main.querySelectorAll('.fct-cv').forEach(e => { e.innerHTML = '<div class="fct-empty">No se pudo cargar Chart.js (revisa que Tampermonkey permita el @require). El Excel sigue funcionando.</div>'; }); return done(); }
@@ -1222,14 +1584,14 @@
     const legend = { position: 'bottom', labels: { boxWidth: 10, font: { size: 10.5 }, filter: it => !/· (plan|tendencia)$/.test(it.text) } };
     const ds = [];
     SER.forEach(x => {
-      ds.push({ label: nm(x), data: x.vals, borderColor: x.col, backgroundColor: x.col, borderDash: x.dash ? [6, 4] : [], tension: .25, spanGaps: true, pointRadius: 3, borderWidth: 2, pointStyle: x.dash ? 'triangle' : 'circle' });
+      ds.push({ fx: x, label: nm(x), data: x.vals, borderColor: x.col, backgroundColor: x.col, borderDash: x.dash ? [6, 4] : [], tension: .25, spanGaps: true, pointRadius: 3, borderWidth: 2, pointStyle: x.dash ? 'triangle' : 'circle' });
       if (x.plan.some(v => v != null)) ds.push({ label: nm(x) + ' · plan', data: x.plan, borderColor: hexA(x.col, .7), borderDash: [2, 3], borderWidth: 1, pointRadius: 0, spanGaps: true });
       if (ST.trend && x.lr) ds.push({ label: nm(x) + ' · tendencia', data: x.vals.map((_, i) => x.lr.at(i)), borderColor: hexA(x.col, .55), borderDash: [6, 4], borderWidth: 1.5, pointRadius: 0 });
     });
     if (isPctM(ST.metric)) ds.push({ label: 'Meta 100%', data: starts.map(() => 100), borderColor: 'rgba(255,255,255,.35)', borderDash: [4, 4], borderWidth: 1, pointRadius: 0 });
     CH.push(new C(main.querySelector('#fct-c1'), { type: 'line', data: { labels, datasets: ds },
       options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false },
-        plugins: { legend, tooltip: { callbacks: { label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw)) } } },
+        plugins: { legend, tooltip: { callbacks: { title: ttTitle, label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw)) + ttCut(c) } } },
         scales: { x: { grid }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
     if (mode === 'DN') {
       const qd = sel.slice(0, 5).map((s, i) => { const q = quadStats(s.wh, s.k, ST.metric, ST.from, ST.to); const col = PALETTE[i % PALETTE.length];
@@ -1237,10 +1599,10 @@
       CH.push(new C(main.querySelector('#fct-c2'), { type: 'bar', data: { labels: ['Front Day', 'Front Night', 'Back Day', 'Back Night'], datasets: qd },
         options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend }, scales: { x: { grid }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
     } else {
-      const ds2 = SER.map(x => ({ label: nm(x), data: x.pct, borderColor: x.col, borderWidth: 2, borderRadius: 3, backgroundColor: x.pct.map(v => v == null ? 'transparent' : hexA(semColor(v), .7)) }));
+      const ds2 = SER.map(x => ({ fx: x, label: nm(x), data: x.pct, borderColor: x.col, borderWidth: 2, borderRadius: 3, backgroundColor: x.pct.map(v => v == null ? 'transparent' : hexA(semColor(v), .7)) }));
       CH.push(new C(main.querySelector('#fct-c2'), { type: 'bar', data: { labels, datasets: ds2 },
         options: { responsive: true, maintainAspectRatio: false, animation: false,
-          plugins: { legend, tooltip: { callbacks: { label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : f1(c.raw) + '%') } } },
+          plugins: { legend, tooltip: { callbacks: { title: ttTitle, label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : f1(c.raw) + '%') + ttCut(c) } } },
           scales: { x: { grid }, y: { grid, suggestedMin: 60, ticks: { callback: v => v + '%' } } } } }));
     }
     let dowDrawn = false;
@@ -1256,10 +1618,11 @@
   }
 
   const HELP_VIEWS = [
-    ['fct-trends', '📈 Tendencias', 'La productividad mensual, semanal, diaria o por turno de cada proceso, con su tendencia. Elige la vista (M/W/D), el nodo, la métrica y los procesos. ⟳ Actualizar descarga lo que falte del rango; ⬇ Excel exporta todo; ⚙ Ajustes es opcional.'],
+    ['fct-trends', '📈 Tendencias', '🎯 Prioridades arriba (qué atender primero y cuántas horas vale). Cada proceso trae Cómo vamos · Por qué · Hacia dónde · Qué hacer. La productividad mensual, semanal, diaria o por turno de cada proceso, con su tendencia. Elige la vista (M/W/D), el nodo, la métrica y los procesos. ⟳ Actualizar descarga lo que falte del rango; ⬇ Excel exporta todo; ⚙ Ajustes es opcional.'],
     ['fct-focus', '🔎 Enfoque', 'Un proceso, una métrica y un cuadrante. Compara el periodo A contra el B (o contra el anterior), turno por turno y por cuadrante.'],
     ['fct-plan', '📋 Plan semanal', 'Carga el PDF o Excel del plan de la semana (WK) y compara el plan contra el real por día y turno. Histórico compara varias semanas.'],
     ['fct-live', '🔴 En vivo', 'El turno en curso: % del turno, contra lo normal del mismo cuadrante (últimas 6 semanas) y cierre estimado. Hora por hora está plegado abajo. Se revisa solo y avisa si algo cae; los breaks no generan alertas.'],
+    ['fct-pln', '📣 Planeación', 'Lo que no se arregla en piso, listo para escalar: horas perdidas por densidad (mezcla) en HC y la meta de rate que corresponde a la carga real; metas a revisar (procesos ≥ 120% sostenido, con sus horas de Support) y, aparte, lo que sí es de piso (horas perdidas por ritmo). Elige la semana; 💬 Copiar lo deja listo para correo o Slack.'],
     ['fct-aa', '👤 Rate por AA', 'Excel semanal con el rate de cada asociado por proceso, filtrable por turno o cuadrante.'],
   ];
   function openHelp(view, sec) {
@@ -1273,7 +1636,7 @@
       ${det('tabs', 'Qué hace cada pestaña', `<table class="fct-tbl fct-glo">${HELP_VIEWS.map(v => row(v[1], esc(v[2]))).join('')}</table>`, !V && !sec)}
       ${det('sym', 'Símbolos y colores', `<table class="fct-tbl fct-glo">
         ${row('Verde / amarillo / rojo', `% de la meta: verde ≥ ${CFG.green}%, amarillo ≥ ${CFG.yellow}%, rojo debajo. En el plan semanal: ${CFG.planGreen}% / ${CFG.planYellow}%.`)}
-        ${row('*', 'Periodo en curso: el dato todavía cambia.')}
+        ${row('*', 'Periodo en curso: el dato todavía cambia. El tooltip dice hasta qué hora llega (ej. datos hasta 21:15).')}${row('Fecha de un Night', 'Es el turno que INICIA ese día: Lun 21-Dic 🌙 = lunes 19:00 → martes 05:30. El tooltip muestra la ventana completa.')}
         ${row('⏳', `Hora en curso, o cerrada hace menos de ${CFG.liveSettle || 20} min (FCLM la sigue cargando). No entra en la proyección.`)}
         ${row('☕', 'Break: paro justificado. En esa hora solo cuenta la parte sin break; no dispara alertas.')}
         ${row('⚠', 'Revisar: paro sin break programado, o una hora atípica (2.5 veces arriba o abajo del turno).')}
@@ -1338,6 +1701,8 @@
       <details class="fct-hd2"><summary>🧪 Verificar datos</summary>
         <div class="fct-note">Revisa con el histórico guardado si "Productividad DA" y "DA Bldg to Bldg" son el mismo número y si FCLM trae datos del año pasado (YOY).</div>
         <div class="fct-row"><button class="fct-btn" id="s-ver">Revisar ahora</button></div><div id="s-verout"></div></details>
+      <div class="fct-sec">🎯 Decisiones</div>
+      <label>Línea base: promedio de los <input type="number" id="s-db" min="2" max="12" value="${CFG.decBase}"> periodos anteriores · horas indirectas: alerta si suben <input type="number" id="s-ip" min="1" max="20" step="0.5" value="${CFG.indPts}"> pts · posible meta baja si promedia ≥ <input type="number" id="s-hp" min="105" max="200" value="${CFG.highPct}">%</label>
       <details class="fct-hd2"><summary>Avanzado (no es necesario tocarlo)</summary>
       <label>Meses hacia atrás <input type="number" id="s-m" min="1" max="36" value="${CFG.monthsBack}"></label>
       <label>Semanas hacia atrás <input type="number" id="s-w" min="1" max="53" value="${CFG.weeksBack}"></label>
@@ -1358,7 +1723,7 @@
       CFG.frPlan = {}; body.querySelectorAll('.s-frp').forEach(i => { CFG.frPlan[i.dataset.k] = +i.value; });
       CFG.breaks = JSON.parse(JSON.stringify(CFG.breaks || {})); body.querySelectorAll('.s-brk').forEach(i => { const [wh, sh] = i.dataset.k.split('|'); CFG.breaks[wh] = Object.assign({}, CFG.breaks[wh], { [sh]: i.value.trim() }); });
       const nv = (id, d, lo) => { const x = v(id).value; return x === '' || !isFinite(+x) ? d : Math.max(lo, +x); };
-      Object.assign(CFG, { stopMin: nv('#s-stop', 30, 15), stopTol: nv('#s-tol', 15, 0), liveSettle: nv('#s-set', 20, 5), liveMinH: nv('#s-mh', 0.5, 0.1) });
+      Object.assign(CFG, { stopMin: nv('#s-stop', 30, 15), stopTol: nv('#s-tol', 15, 0), liveSettle: nv('#s-set', 20, 5), liveMinH: nv('#s-mh', 0.5, 0.1), decBase: nv('#s-db', 4, 2), indPts: nv('#s-ip', 3, 1), highPct: nv('#s-hp', 120, 105) });
       saveCfg(); toast('Ajustes guardados'); document.getElementById('fct-set').style.display = 'none'; renderTrends(); try { renderLive(); } catch (e) { /* */ }
     };
     v('#s-bk').onclick = () => {
@@ -2206,49 +2571,96 @@
   }
   let FCH = [];
   const killFCharts = () => { FCH.forEach(c => { try { c.destroy(); } catch (e) { /* */ } }); FCH = []; };
-  function focusShifts(wh, from, to, q, days) {
+  function focusShifts(wh, from, to, q, days, ex) {
     const S = allSnaps(), out = [], now = new Date();
     for (let d = parseISO(from), e = parseISO(to); d <= e; d = addDays(d, 1)) {
       const date = iso(d); if (days && !days.includes(d.getDay())) continue;
+      if (ex && date >= ex.from && date <= ex.to) continue;
       for (const sh of ['D', 'N']) {
-        if (!inQuad(date, sh, q) || shiftWin(date, sh).st >= now) continue;
-        const s = S[skey(wh, 'T' + sh, date)]; out.push({ date, sh, s: s && !s.empty ? s : null, miss: !s });
+        const w = shiftWin(date, sh);
+        if (!inQuad(date, sh, q) || w.st >= now) continue;
+        const s = S[skey(wh, 'T' + sh, date)]; out.push({ date, sh, s: s && !s.empty ? s : null, miss: !s, cur: w.en > now });
       }
     }
     return out;
   }
-  function focusPeriod(r) {
+  // el turno en curso se muestra en la tabla pero no cuenta en totales, cuadrantes ni comparaciones
+  function focusPeriod(r, ex) {
     const { wh, k, m } = FS;
-    const sh = focusShifts(wh, r.from, r.to, FS.q, FS.days);
-    const rows = sh.filter(x => x.s).map(x => { const a = aggSnaps([x.s], k); return Object.assign({}, x, { a, val: aggVal(a, m, wh, k), qs: quadsOf(x.date, x.sh) }); }).filter(x => x.a.n || x.a.nf);
-    const quads = QUADS.map(q => { const hv = focusShifts(wh, r.from, r.to, q, FS.days).filter(x => x.s); const ag = aggSnaps(hv.map(x => x.s), k); return { q, agg: ag, val: aggVal(ag, m, wh, k) }; });
-    return { r, rows, miss: sh.filter(x => x.miss).length, tot: sh.length, agg: aggSnaps(rows.map(x => x.s), k), quads };
+    const sh = focusShifts(wh, r.from, r.to, FS.q, FS.days, ex);
+    const all = sh.filter(x => x.s).map(x => { const a = aggSnaps([x.s], k); return Object.assign({}, x, { a, val: aggVal(a, m, wh, k), qs: quadsOf(x.date, x.sh), rx: rdx(a, wh, k) }); }).filter(x => x.a.n || x.a.nf);
+    const rows = all.filter(x => !x.cur), live = all.filter(x => x.cur);
+    const quads = QUADS.map(q => { const hv = focusShifts(wh, r.from, r.to, q, FS.days, ex).filter(x => x.s && !x.cur); const ag = aggSnaps(hv.map(x => x.s), k); return { q, agg: ag, val: aggVal(ag, m, wh, k), rx: rdx(ag, wh, k) }; });
+    const agg = aggSnaps(rows.map(x => x.s), k);
+    return { r, ex, rows, live, miss: sh.filter(x => x.miss).length, tot: sh.length - live.length, agg, quads, rx: rdx(agg, wh, k) };
   }
+  const fOver = (a, b) => a.from <= b.to && b.from <= a.to;
+  // B a comparar: si se encima con A, B sin los días de A (si queda algo)
+  function focusB() {
+    if (!FS.useB) return { PB: null, over: false };
+    const over = fOver(FS.A, FS.B);
+    if (!over) return { PB: focusPeriod(FS.B), over: false };
+    const PBx = focusPeriod(FS.B, FS.A);
+    return PBx.agg.n ? { PB: PBx, over: true, full: focusPeriod(FS.B) } : { PB: focusPeriod(FS.B), over: true, same: true };
+  }
+  const fLater = () => FS.B.from > FS.A.to ? 'B' : FS.A.from > FS.B.to ? 'A' : null;   // cuál periodo es más reciente
+  const perTurn = (P, m, wh, k) => { const v = aggVal(P.agg, m, wh, k); return v != null && METRICS[m].sum && P.agg.n ? v / P.agg.n : v; };
+  const bLbl = P => P && P.ex ? 'B sin los días de A' : 'B';
   function focus3(PA, PB) {
     const { wh, k } = FS, pr = procOf(wh, k), a = PA.agg; if (!a.n) return null;
     const hasPlan = a.pct != null, qv = z => hasPlan ? z.agg.pct : z.agg.r, sfx = hasPlan ? '%' : '', pts = hasPlan ? ' pts' : '';
-    let ex = '';
-    const qa = PA.quads.filter(z => z.agg.n && qv(z) != null);
-    if (PB && PB.agg.n) {
-      const ds = qa.map(z => { const zb = PB.quads.find(y => y.q === z.q); return qv(zb) != null ? { q: z.q, d: qv(z) - qv(zb) } : null; }).filter(Boolean);
-      if (ds.length) { const w = ds.reduce((x, y) => y.d < x.d ? y : x), b = ds.reduce((x, y) => y.d > x.d ? y : x);
-        ex = (w.d < 0 ? `Por cuadrante, la mayor caída es ${w.q} (${fSign(w.d)}${pts})` : 'Ningún cuadrante cayó') + (b.d > 0 ? `${w.d < 0 ? ' y' : ';'} la mayor mejora ${b.q} (${fSign(b.d)}${pts})` : '') + '.'; }
-    } else if (qa.length >= 2) {
+    const ex = [];
+    const qa = PA.quads.filter(z => z.agg.n && qv(z) != null), lat = fLater(), bl = bLbl(PB);
+    if (PB && PB.agg.n && FS.q === 'ALL') {
+      // cambio en orden de tiempo: del periodo anterior al más reciente
+      const ds = qa.map(z => { const zb = PB.quads.find(y => y.q === z.q); return zb && zb.agg.n && qv(zb) != null ? { q: z.q, d: lat === 'A' ? qv(z) - qv(zb) : qv(zb) - qv(z) } : null; }).filter(Boolean);
+      if (ds.length) {
+        const w = ds.reduce((x, y) => y.d < x.d ? y : x), b = ds.reduce((x, y) => y.d > x.d ? y : x), dir = lat === 'A' ? `de ${bl} a A` : `de A a ${bl}`;
+        ex.push(`Por cuadrante, ${dir}: ` + (w.d < 0 ? `el que más empeoró es ${w.q} (${fSign(w.d)}${pts})` : 'ninguno empeoró') + (b.d > 0 && b.q !== w.q ? `; el que más mejoró, ${b.q} (${fSign(b.d)}${pts})` : '') + '.');
+      }
+    } else if (!PB && FS.q === 'ALL' && qa.length >= 2) {
       const lo = qa.reduce((x, y) => qv(y) < qv(x) ? y : x), hi = qa.reduce((x, y) => qv(y) > qv(x) ? y : x);
-      ex = `El cuadrante más débil es ${lo.q} (${f1(qv(lo))}${sfx}) y el más fuerte ${hi.q} (${f1(qv(hi))}${sfx}).`;
+      ex.push(`El cuadrante más débil es ${lo.q} (${f1(qv(lo))}${sfx}) y el más fuerte ${hi.q} (${f1(qv(hi))}${sfx}).`);
     }
+    // ⚖ ritmo vs densidad: A, B y por cuadrante
+    const ra = PA.rx, rb = PB && PB.rx;
+    if (ra) {
+      ex.unshift(`A: ${rdxTxt(ra, a.n, 'por turno')} → ${RDX_L[rdxCls(ra)]}.` + (rb ? ` ${bl}: ritmo ${f1(rb.pace)}% · densidad ${fSign(rb.densPts)} pts → ${RDX_L[rdxCls(rb)]}.` : ''));
+      if (FS.q === 'ALL') { const qq = PA.quads.filter(z => z.rx && z.agg.n).map(z => `${z.q} ${RDX_L[rdxCls(z.rx)]} (ritmo ${f1(z.rx.pace)}%, dens ${fSign(z.rx.densPts)})`); if (qq.length > 1) ex.push(`En A por cuadrante: ${qq.join(' · ')}.`); }
+    }
+    const lowP = PA.rows.filter(x => x.rx && x.rx.pace < 95);
+    if (lowP.length) ex.push(`Turnos de A con ritmo bajo (JPH < 95% de la meta): ${lowP.map(x => dLbl(x.date, x.sh) + ' ' + f1(x.rx.pace) + '%').join(', ')}.`);
+    if (PA.live.length) ex.push(`${PA.live.map(x => dLbl(x.date, x.sh)).join(', ')} sigue en curso y no se cuenta.`);
     const norm = z => Object.assign({}, z, { v: z.n ? z.v / z.n : 0, h: z.n ? z.h / z.n : 0 });
-    const dhs = PA.rows.map(x => x.a.dhv).filter(x => x != null);
-    const L = explain3({ name: wh + ' · ' + pr.n + (FS.q !== 'ALL' ? ' · ' + FS.q : ''), cur: Object.assign(norm(a), { dhv: a.dhv }), prev: PB && PB.agg.n ? norm(PB.agg) : null, prevLbl: 'periodo B',
-      per: 'turno', perP: 'turnos', horizon: 6, perShift: true, vals: PA.rows.map(x => hasPlan ? x.a.pct : x.a.r), dhPer: dhs.length ? avg(dhs) : null, extraWhy: ex });
+    const dhs = PA.rows.map(x => x.a.dhv).filter(x => x != null), vals = PA.rows.map(x => hasPlan ? x.a.pct : x.a.r);
+    // periodo cerrado (termina antes de hoy): no se proyecta; se describe cómo fue dentro del periodo
+    const closed = FS.A.to < iso(today0()) && !PA.live.length;
+    let closedTxt = null;
+    if (closed) {
+      const g = vals.filter(x => x != null), h = Math.floor(g.length / 2);
+      const worst = PA.rows.filter(x => x.a.dhv != null).sort((x, y) => x.a.dhv - y.a.dhv).slice(0, 2).filter(x => x.a.dhv < 0);
+      closedTxt = `Periodo cerrado: no se proyecta.${g.length >= 4 ? ` Dentro del periodo pasó de ~${f1(avg(g.slice(0, h)))}${sfx} (primera mitad) a ~${f1(avg(g.slice(h)))}${sfx} (segunda mitad).` : ''}${worst.length && a.dhv < 0 ? ` Los que más horas perdieron: ${worst.map(x => `${dLbl(x.date, x.sh)} (${fSign(x.a.dhv)} h${x.rx ? ', ' + RDX_L[rdxCls(x.rx)] : ''})`).join(', ')}${(w => w <= 100 ? ` = ${f1(w)}% de lo perdido` : `: suman más que la pérdida neta (${fSign(a.dhv)} h) porque otros turnos ganaron horas`)(sum(worst.map(x => x.a.dhv)) / a.dhv * 100)}.` : ''}`;
+    }
+    const L = explain3({ name: wh + ' · ' + pr.n + (FS.q !== 'ALL' ? ' · ' + FS.q : ''), cur: Object.assign(norm(a), { dhv: a.dhv }), prev: PB && PB.agg.n ? norm(PB.agg) : null, prevLbl: bl === 'B' ? 'periodo B' : bl,
+      per: 'turno', perP: 'turnos', horizon: 6, perShift: true, vals, dhPer: dhs.length ? avg(dhs) : null, extraWhy: ex.join(' '), skipVol: !!ra, closedTxt });
+    if (a.dhv != null && PB && PB.agg.n && PB.agg.dhv != null && PA.agg.n !== PB.agg.n) L[0].t += ` Por turno: A ${fSign(a.dhv / a.n)} h contra ${fSign(PB.agg.dhv / PB.agg.n)} h en ${bl}.`;
+    // qué hacer, con ritmo vs densidad
+    if (ra && a.dhv != null && a.dhv < 0) {
+      const t = rdxIsMix(ra) ? `Es mezcla: la gente va en ritmo (${f1(ra.pace)}%) y la densidad le quita ~${f1(-ra.densPts)} pts (${hOf(ra.mixH / a.n, 'por turno')}). No mover gente; escalarlo a planeación con estos datos para revisar la carga o la meta.`
+        : ra.pace < 95 ? `Es ritmo: JPH al ${f1(ra.pace)}% de la meta (${hOf(ra.paceH / a.n, 'por turno')}). Revisar Time on Task${lowP.length ? ' de ' + lowP.slice(0, 3).map(x => dLbl(x.date, x.sh)).join(', ') : ''} y la asignación de gente.${ra.dens <= 95 ? ' La parte de densidad se escala al plan.' : ''}`
+        : lowP.length ? `En conjunto el ritmo está en meta (${f1(ra.pace)}%), pero ${lowP.length === 1 ? 'hubo un turno' : 'hubo turnos'} con ritmo bajo: ${lowP.map(x => dLbl(x.date, x.sh)).join(', ')}. Revisarlos en Time on Task; el resto es ${ra.dens <= 95 ? 'mezcla (escalar al plan)' : 'variación normal'}.`
+        : 'Ni el ritmo ni la densidad explican la pérdida: revisar las horas del proceso en el PPR (horas cargadas de más o de otro proceso).';
+      L.push({ k: 'Qué hacer', lvl: 'warn', t });
+    }
     return L;
   }
   function focusDetail(PA, PB) {
     const { wh, k, m } = FS, M = METRICS[m], sfx = M.u === '%' ? '%' : M.u === 'h' ? ' h' : '', out = [];
-    const rng = (P, n) => `Periodo ${n}: ${P.r.from} → ${P.r.to} · ${P.agg.n} turnos con actividad de ${P.tot}${P.miss ? ` (${P.miss} sin descargar: pulsa ⟳ Actualizar)` : ''}.`;
+    const rng = (P, n) => `Periodo ${n}: ${P.r.from} → ${P.r.to}${P.ex ? ' (sin los días de A, porque se enciman)' : ''} · ${P.agg.n} turnos con actividad de ${P.tot}${P.miss ? ` (${P.miss} sin descargar: pulsa ⟳ Actualizar)` : ''}${P.live.length ? ` · ${P.live.map(x => dLbl(x.date, x.sh)).join(', ')} en curso, no cuenta` : ''}.`;
     out.push({ lvl: PA.miss ? 'warn' : 'info', t: rng(PA, 'A') }); if (PB) out.push({ lvl: PB.miss ? 'warn' : 'info', t: rng(PB, 'B') });
-    PA.quads.forEach(z => { const zb = PB && PB.quads.find(y => y.q === z.q); const vb = zb ? zb.val : null;
-      out.push({ lvl: 'info', t: `${z.q}: ${z.val == null ? 'sin datos' : M.f(z.val) + sfx + ' (' + z.agg.n + ' turnos)'}${PB ? ` · B: ${vb == null ? '—' : M.f(vb) + sfx}${z.val != null && vb != null ? ' · cambio ' + fSign(z.val - vb, M.f) : ''}` : ''}` }); });
+    const pt = z => z.val != null && M.sum && z.agg.n ? z.val / z.agg.n : z.val, ptT = M.sum ? ' por turno' : '';
+    PA.quads.forEach(z => { const zb = PB && PB.quads.find(y => y.q === z.q); const vb = zb && zb.agg.n ? pt(zb) : null, va = z.agg.n ? pt(z) : null;
+      out.push({ lvl: 'info', t: `${z.q}: ${va == null ? 'sin datos' : M.f(va) + sfx + ptT + ' (' + z.agg.n + ' turnos)'}${PB ? ` · B: ${vb == null ? '—' : M.f(vb) + sfx + ptT + ' (' + zb.agg.n + ')'}${va != null && vb != null ? ' · A − B ' + fSign(va - vb, M.f) : ''}` : ''}${z.rx && z.agg.n ? ` · ⚖ ritmo ${f1(z.rx.pace)}%, densidad ${fSign(z.rx.densPts)} pts (${RDX_L[rdxCls(z.rx)]})` : ''}` }); });
     const R = PA.rows.filter(x => x.val != null);
     if (R.length >= 3) {
       const best = R.reduce((x, y) => (M.hi === false ? y.val < x.val : y.val > x.val) ? y : x), worst = R.reduce((x, y) => (M.hi === false ? y.val > x.val : y.val < x.val) ? y : x);
@@ -2288,7 +2700,7 @@
     fixFS(); killFCharts();
     const body = mo.querySelector('.fct-body'), keep = body.scrollTop;
     const { wh, k, m } = FS, M = METRICS[m], pr = procOf(wh, k), sfx = M.u === '%' ? '%' : M.u === 'h' ? ' h' : '';
-    const PA = focusPeriod(FS.A), PB = FS.useB ? focusPeriod(FS.B) : null, miss = PA.miss + (PB ? PB.miss : 0);
+    const PA = focusPeriod(FS.A), FB = focusB(), PB = FB.PB, miss = PA.miss + (PB ? PB.miss : 0);
     const acts = mo.querySelector('.fct-acts');
     acts.innerHTML = `<span class="fct-sync" id="fct-fst">${esc(syncStatus())}</span>
       <button class="fct-btn pri${miss && !SYNC.running ? ' pulse' : ''}" data-a="ref" title="Descarga los turnos que falten; si ya está todo, vuelve a cargar ambos periodos">${SYNC.running ? '⏹ Detener' : '⟳ Actualizar datos'}${miss && !SYNC.running ? ` (${miss} por bajar)` : ''}</button>
@@ -2329,19 +2741,29 @@
     if (!PA.agg.n) {
       main.innerHTML = `<div class="fct-empty"><div style="font-size:40px">🔎</div><h3>${PA.miss ? 'Faltan datos de ese periodo' : 'Sin actividad en ese periodo'}</h3><p>${PA.miss ? `Hay ${PA.miss} turnos sin descargar. Pulsa <b>⟳ Actualizar datos</b> arriba.` : `${esc(pr.n)} no tuvo actividad (o FCLM no la reportó) en ese periodo, cuadrante y días. Prueba con otros filtros.`}</p></div>`; return done();
     }
-    const vA = aggVal(PA.agg, m, wh, k), vB = PB ? aggVal(PB.agg, m, wh, k) : null, dl = vA != null && vB != null ? vA - vB : null;
-    const dCol = dl == null || M.hi == null ? '#aeaeb2' : ((M.hi === false ? dl < 0 : dl > 0) ? LV.good : LV.bad), isP = m === 'pct' || m === 'jphPct';
+    // con distinto número de turnos, las métricas de suma se comparan por turno
+    const byT = M.sum && PB && PB.agg.n && PA.agg.n !== PB.agg.n;
+    const vA = aggVal(PA.agg, m, wh, k), vB = PB ? aggVal(PB.agg, m, wh, k) : null;
+    const cA = byT ? perTurn(PA, m, wh, k) : vA, cB = byT ? perTurn(PB, m, wh, k) : vB, dl = cA != null && cB != null ? cA - cB : null;
+    const better = dl == null || M.hi == null || Math.abs(dl) < 1e-9 ? null : (M.hi === false ? dl < 0 : dl > 0);
+    const dCol = better == null ? '#aeaeb2' : better ? LV.good : LV.bad, isP = m === 'pct' || m === 'jphPct', bl = bLbl(PB);
+    const ptS = P => M.sum && P.agg.n && aggVal(P.agg, m, wh, k) != null ? ` · ${M.f(perTurn(P, m, wh, k))}${sfx} por turno` : '';
+    const liveS = P => P.live.length ? ` · +${P.live.length} en curso sin contar` : '';
     const kp = (t, col, v, sub) => `<div class="fct-kpi" style="border-left-color:${col}"><div class="fct-kn">${t}</div><div class="fct-kv" style="color:${isP && v != null ? semColor(v) : '#f5f5f7'}">${v == null ? '—' : M.f(v) + sfx}</div><div class="fct-ks">${sub}</div></div>`;
-    const kpis = kp(`A · ${FS.A.from} → ${FS.A.to}`, '#0a84ff', vA, `${PA.agg.n} turnos${PA.miss ? ` · ${PA.miss} sin bajar` : ''}`)
-      + (PB ? kp(`B · ${FS.B.from} → ${FS.B.to}`, '#ff9f0a', vB, `${PB.agg.n} turnos${PB.miss ? ` · ${PB.miss} sin bajar` : ''}`)
-        + `<div class="fct-kpi" style="border-left-color:${dCol}"><div class="fct-kn">Cambio A vs B</div><div class="fct-kv" style="color:${dCol}">${dl == null ? '—' : fSign(dl, M.f) + (M.u === '%' ? ' pts' : sfx)}</div><div class="fct-ks">${vB ? sgp(pcg(vA, vB), 1) + ' relativo' : ''}</div></div>` : '');
+    const dTxt = dl == null ? '' : better == null ? 'sin cambio' : `A ${better ? 'mejor' : 'peor'} que ${bl} por ${M.f(Math.abs(dl))}${M.u === '%' ? ' pts' : sfx}${byT ? ' por turno' : ''}`;
+    const kpis = kp(`A · ${FS.A.from} → ${FS.A.to}`, '#0a84ff', vA, `${PA.agg.n} turnos${ptS(PA)}${PA.miss ? ` · ${PA.miss} sin bajar` : ''}${liveS(PA)}`)
+      + (PB ? kp(`${PB.ex ? 'B sin los días de A' : 'B'} · ${FS.B.from} → ${FS.B.to}`, '#ff9f0a', vB, `${PB.agg.n} turnos${ptS(PB)}${PB.miss ? ` · ${PB.miss} sin bajar` : ''}${liveS(PB)}`)
+        + `<div class="fct-kpi" style="border-left-color:${dCol}"><div class="fct-kn">Cambio A − ${esc(bl)}${byT ? ' (por turno)' : ''}</div><div class="fct-kv" style="color:${dCol}">${dl == null ? '—' : fSign(dl, M.f) + (M.u === '%' ? ' pts' : sfx)}</div><div class="fct-ks">${esc(dTxt)}</div></div>` : '');
+    const ovNote = FB.over ? `<div class="fct-note" style="color:${LV.warn}">⚠ Los periodos A y B se enciman${FB.same ? ' y B no tiene turnos fuera de A, así que se comparan completos (la comparación casi no dice nada)' : `: B se compara <b>sin los días de A</b> (${PB.agg.n} turnos). B completo: ${(v => v == null ? '—' : M.f(v) + sfx)(aggVal(FB.full.agg, m, wh, k))} en ${FB.full.agg.n} turnos`}. Para comparar bien, usa periodos que no se encimen.</div>` : '';
+    const byTNote = byT ? `<div class="fct-note">A tiene ${PA.agg.n} turnos y B ${PB.agg.n}: el cambio se compara <b>por turno</b>, porque el total depende de cuántos turnos tiene cada periodo.</div>` : '';
     const L3 = focus3(PA, PB);
     const det = focusDetail(PA, PB), nBad = det.filter(t => t.lvl === 'bad').length + (L3 ? L3.filter(t => t.lvl === 'bad').length : 0);
-    const rows = [].concat(PA.rows.map(x => Object.assign({ p: 'A' }, x)), PB ? PB.rows.map(x => Object.assign({ p: 'B' }, x)) : []).sort((a, b) => a.p === b.p ? (a.date + a.sh < b.date + b.sh ? -1 : 1) : (a.p < b.p ? -1 : 1));
-    const tbl = `<div class="fct-tw"><table class="fct-tbl"><thead><tr><th>Turno</th><th>Per.</th><th>Cuadrante</th><th>Volumen</th><th>Horas</th><th>Rate</th><th>% plan</th><th>Δ horas</th><th>${esc(M.n)}</th></tr></thead><tbody>${rows.slice(0, 160).map(x => `<tr><td class="fct-tn">${dLbl(x.date, x.sh)}</td><td style="color:${x.p === 'A' ? '#0a84ff' : '#ff9f0a'}">${x.p}</td><td>${x.qs.join(' + ')}</td><td>${fInt(x.a.v)}</td><td>${f1(x.a.h)}</td><td>${f1(x.a.r)}</td><td style="color:${semColor(x.a.pct)}">${x.a.pct == null ? '—' : f1(x.a.pct) + '%'}</td><td>${x.a.dhv == null ? '—' : fSign(x.a.dhv)}</td><td><b>${x.val == null ? '—' : M.f(x.val) + sfx}</b></td></tr>`).join('')}</tbody></table></div>${rows.length > 160 ? `<div class="fct-note">Se muestran 160 de ${rows.length} turnos; el Excel trae todos.</div>` : ''}`;
-    main.innerHTML = `<div class="fct-kpis">${kpis}</div>
+    const hasRx = !!(frOf(wh, k) && frOf(wh, k).kind === 'JPH');
+    const rows = [].concat(PA.rows.concat(PA.live).map(x => Object.assign({ p: 'A' }, x)), PB ? PB.rows.concat(PB.live).map(x => Object.assign({ p: 'B' }, x)) : []).sort((a, b) => a.p === b.p ? (a.date + a.sh < b.date + b.sh ? -1 : 1) : (a.p < b.p ? -1 : 1));
+    const tbl = `<div class="fct-tw"><table class="fct-tbl"><thead><tr><th>Turno</th><th>Per.</th><th>Cuadrante</th><th>Volumen</th><th>Horas</th><th>Rate</th><th>% plan</th><th>Δ horas</th>${hasRx ? '<th>Ritmo</th><th>Densidad</th><th>Lectura</th>' : ''}<th>${esc(M.n)}</th></tr></thead><tbody>${rows.slice(0, 160).map(x => `<tr style="${x.cur ? 'opacity:.6' : ''}"><td class="fct-tn">${dLbl(x.date, x.sh)}${x.cur ? ' <i title="En curso: no cuenta en totales ni comparaciones">(en curso)</i>' : ''}</td><td style="color:${x.p === 'A' ? '#0a84ff' : '#ff9f0a'}">${x.p}</td><td>${x.qs.join(' + ')}</td><td>${fInt(x.a.v)}</td><td>${f1(x.a.h)}</td><td>${f1(x.a.r)}</td><td style="color:${semColor(x.a.pct)}">${x.a.pct == null ? '—' : f1(x.a.pct) + '%'}</td><td>${x.a.dhv == null ? '—' : fSign(x.a.dhv)}</td>${hasRx ? (x.rx ? `<td style="color:${semColor(x.rx.pace)}">${f1(x.rx.pace)}%</td><td>${fSign(x.rx.densPts)} pts</td><td>${RDX_L[rdxCls(x.rx)]}</td>` : '<td>—</td><td>—</td><td>—</td>') : ''}<td><b>${x.val == null ? '—' : M.f(x.val) + sfx}</b></td></tr>`).join('')}</tbody></table></div>${rows.length > 160 ? `<div class="fct-note">Se muestran 160 de ${rows.length} turnos; el Excel trae todos.</div>` : ''}`;
+    main.innerHTML = `<div class="fct-kpis">${kpis}</div>${ovNote}${byTNote}
       <div class="fct-grid2"><div class="fct-card"><div class="fct-sec">${esc(M.n)} por turno · ${esc(pr.n)}${FS.q !== 'ALL' ? ' · ' + FS.q : ''}</div><div class="fct-cv"><canvas id="ff-c2"></canvas></div></div>
-        <div class="fct-card"><div class="fct-sec">${esc(M.n)} por cuadrante</div><div class="fct-cv"><canvas id="ff-c1"></canvas></div></div></div>
+        <div class="fct-card"><div class="fct-sec">${esc(M.n)} por cuadrante${byT ? ' (por turno)' : ''}</div><div class="fct-cv"><canvas id="ff-c1"></canvas></div></div></div>
       ${L3 ? `<div class="fct-s3g">${sum3Html('🎯 En corto · ' + wh + ' · ' + pr.n, '#0a84ff', L3)}</div>` : ''}
       <div class="fct-sec" style="margin-top:2px">Turnos (${rows.length})</div>${tbl}
       ${insButton('ff-insbox', !!FS.insOpen, nBad)}
@@ -2352,15 +2774,17 @@
     const grid = { color: 'rgba(255,255,255,.06)' }, legend = { position: 'bottom', labels: { boxWidth: 10, font: { size: 10.5 } } };
     // los turnos de A y B se alinean por posición dentro del periodo (día + turno); si falta uno, queda hueco
     const slot = (x, r) => Math.round((parseISO(x.date) - parseISO(r.from)) / 864e5) * 2 + (x.sh === 'N' ? 1 : 0);
-    const mA = new Map(PA.rows.map(x => [slot(x, FS.A), x])), mB = PB ? new Map(PB.rows.map(x => [slot(x, FS.B), x])) : new Map();
+    const seq = !!(PB && PB.ex);   // B sin los días de A: se alinean por orden (1.º con 1.º), no por posición en el calendario
+    const mA = new Map(PA.rows.map((x, i) => [seq ? i : slot(x, FS.A), x])), mB = PB ? new Map(PB.rows.map((x, i) => [seq ? i : slot(x, FS.B), x])) : new Map();
     const slots = [...new Set([...mA.keys(), ...mB.keys()])].sort((p, q) => p - q);
     const ds = [{ label: 'A', data: slots.map(s => mA.has(s) ? mA.get(s).val : null), borderColor: '#0a84ff', backgroundColor: '#0a84ff', tension: .25, spanGaps: true, pointRadius: 3, borderWidth: 2 }];
     if (PB) ds.push({ label: 'B', data: slots.map(s => mB.has(s) ? mB.get(s).val : null), borderColor: '#ff9f0a', backgroundColor: '#ff9f0a', tension: .25, spanGaps: true, pointRadius: 3, borderWidth: 2, borderDash: [6, 4] });
     if (isP) ds.push({ label: 'Meta 100%', data: slots.map(() => 100), borderColor: 'rgba(255,255,255,.35)', borderDash: [4, 4], borderWidth: 1, pointRadius: 0 });
-    FCH.push(new C(body.querySelector('#ff-c2'), { type: 'line', data: { labels: slots.map(s => dLbl(iso(addDays(parseISO(FS.A.from), Math.floor(s / 2))), s % 2 ? 'N' : 'D')), datasets: ds },
+    FCH.push(new C(body.querySelector('#ff-c2'), { type: 'line', data: { labels: slots.map(s => { const xa = mA.get(s), la = xa ? dLbl(xa.date, xa.sh) : seq ? '' : dLbl(iso(addDays(parseISO(FS.A.from), Math.floor(s / 2))), s % 2 ? 'N' : 'D'); if (!PB) return la; const xb = mB.get(s); return [la, xb ? 'B: ' + dLbl(xb.date, xb.sh) : '']; }), datasets: ds },
       options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false }, plugins: { legend, tooltip: { callbacks: { title: it => { const s = slots[it[0].dataIndex], xa = mA.get(s), xb = mB.get(s); return 'A: ' + (xa ? dLbl(xa.date, xa.sh) : '—') + (PB ? ' · B: ' + (xb ? dLbl(xb.date, xb.sh) : '—') : ''); }, label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw) + sfx) } } }, scales: { x: { grid, ticks: { maxRotation: 70, autoSkip: true } }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
-    const qd = [{ label: 'A', data: PA.quads.map(z => z.val), backgroundColor: 'rgba(10,132,255,.75)', borderRadius: 3 }];
-    if (PB) qd.push({ label: 'B', data: PB.quads.map(z => z.val), backgroundColor: 'rgba(255,159,10,.75)', borderRadius: 3 });
+    const qv2 = z => z.val != null && byT && z.agg.n ? z.val / z.agg.n : z.val;
+    const qd = [{ label: 'A' + (byT ? ' (por turno)' : ''), data: PA.quads.map(qv2), backgroundColor: 'rgba(10,132,255,.75)', borderRadius: 3 }];
+    if (PB) qd.push({ label: bl + (byT ? ' (por turno)' : ''), data: PB.quads.map(qv2), backgroundColor: 'rgba(255,159,10,.75)', borderRadius: 3 });
     FCH.push(new C(body.querySelector('#ff-c1'), { type: 'bar', data: { labels: QUADS, datasets: qd }, options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend, tooltip: { callbacks: { label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw) + sfx) } } }, scales: { x: { grid }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
     done();
   }
@@ -2369,7 +2793,7 @@
     const { wh, k, m } = FS, M = METRICS[m], pr = procOf(wh, k), r1 = v => v == null || !isFinite(v) ? null : Math.round(v * 100) / 100;
     const L3 = focus3(PA, PB), det = focusDetail(PA, PB), wb = X.utils.book_new();
     const res = [[`Enfoque · ${wh} · ${pr.n}${FS.q !== 'ALL' ? ' · ' + FS.q : ''}`], ['Métrica', M.n], ['Periodo A', FS.A.from + ' → ' + FS.A.to]];
-    if (PB) res.push(['Periodo B', FS.B.from + ' → ' + FS.B.to]);
+    if (PB) res.push([PB.ex ? 'Periodo B (sin los días de A)' : 'Periodo B', FS.B.from + ' → ' + FS.B.to]);
     res.push(['Días de inicio', FS.days.map(d => DAYN[d]).join(', ')], ['Cuadrantes', 'Front Day dom 07:00→mié 19:00 · Back Day mié 07:00→sáb 19:00 · Front Night dom 19:00→jue 05:30 · Back Night mié 19:00→dom 05:30 (el miércoles cuenta en ambos)'], [], ['En corto']);
     (L3 || []).forEach(x => res.push([x.k, x.t])); res.push([], ['Detalle']); det.forEach(x => res.push(['', x.t]));
     const sr = X.utils.aoa_to_sheet(res); sr['!cols'] = [{ wch: 18 }, { wch: 140 }]; X.utils.book_append_sheet(wb, sr, 'Resumen');
@@ -2545,7 +2969,7 @@
       let cur = snap && !snap.empty ? aggSnaps([snap], k) : null;
       if (!cur || !cur.n) cur = aggSnaps(hrs.filter(x => x.o).map(x => ({ p: { [k]: x.o } })), k);
       const hasP = cur.pct != null, ref = hasP ? cur.pct : cur.r;
-      const SP = liveStops(wh, s, wins, k, cur, el, brs);
+      const SP = liveStops(wh, s, wins, k, cur, el, brs), bA = aggSnaps(base, k);
       const bSum = (bl, f) => sum(bl.map(b => b.o ? b.o[f] || 0 : 0));
       hrs.forEach(x => {
         if (!x.o) return;
@@ -2569,17 +2993,17 @@
         // hora confiable = cerrada hace liveSettle min o más, con horas suficientes, sin valor atípico; con break solo si ya está el detalle de 15 min
         x.odd = !x.paro.length && !(x.brk && !x.prod) && v != null && ref > 0 && (v > ref * 2.5 || v < ref * 0.4);
         x.ok = x.w.full && !x.wait && !x.odd && !x.low && !(x.brk && !x.prod);
+        // ⚡ posible atípica alta: más de 50 pts arriba de lo normal del cuadrante (se usa, pero se avisa y se muestra el cierre sin ella)
+        x.hi = x.ok && hasP && x.ePct != null && bA.pct != null && x.ePct - bA.pct > 50;
       });
       const done = hrs.filter(x => x.ok), rec = done.slice(-3);
-      let recent = null;
-      if (rec.length) {
-        const h = sum(rec.map(x => x.E.h)), hp = sum(rec.map(x => x.E.hp)), v = sum(rec.map(x => x.E.v));
-        recent = { n: rec.length, h, v, pct: hasP && hp && h ? hp / h * 100 : null, r: h ? v / h : null, lbl: rec[0].w.lbl.split('–')[0] + '–' + rec[rec.length - 1].w.lbl.split('–')[1] };
-      }
+      const recOf = rr => { if (!rr.length) return null; const h = sum(rr.map(x => x.E.h)), hp = sum(rr.map(x => x.E.hp)), v = sum(rr.map(x => x.E.v));
+        return { n: rr.length, h, v, pct: hasP && hp && h ? hp / h * 100 : null, r: h ? v / h : null, lbl: rr[0].w.lbl.split('–')[0] + '–' + rr[rr.length - 1].w.lbl.split('–')[1] }; };
+      const recent = recOf(rec), hiH = hrs.filter(x => x.hi), recentX = rec.some(x => x.hi) ? recOf(done.filter(x => !x.hi).slice(-3)) : null;
       // ¿siguen corriendo las horas pagadas durante el break? (horas por bloque en break ÷ horas por bloque normal)
       const jbl = SP.stops.filter(z => z.just).flatMap(z => z.bl), nbl = SP.tl.filter(b => !b.idle);
       const hn = avg(nbl.map(b => b.o ? b.o.h : 0)), paidBrk = jbl.length && hn > 0 ? avg(jbl.map(b => b.o ? b.o.h : 0)) / hn : null;
-      return { k, pr, cur, base: aggSnaps(base, k), hrs, last: done[done.length - 1] || null, recent, wait: hrs.filter(x => x.o && x.wait), odd: hrs.filter(x => x.odd && !x.wait),
+      return { k, pr, cur, base: bA, hrs, hiH, recentX, last: done[done.length - 1] || null, recent, wait: hrs.filter(x => x.o && x.wait), odd: hrs.filter(x => x.odd && !x.wait),
         stops: SP.stops, paro: SP.stops.filter(z => !z.just), paidBrk };
     }).filter(x => x.cur.n || x.hrs.some(h => h.o));
     return { s, wh, st, en, el, tot, qs, procs, brs, nBase: base.length };
@@ -2590,6 +3014,26 @@
     const plan = GS.get(key);
     const rows = planCalc(plan).filter(r => r.found && CFG.nodes.includes(r.f.wh)).map(r => ({ f: r.f, x: r.cells.find(c => c.c.date === s.date && c.c.sh === s.sh) })).filter(r => r.x && r.x.p != null);
     return rows.length ? { plan, rows } : null;
+  }
+  // % solo con horas cerradas y confiables (sin la hora que FCLM sigue cargando)
+  function closedPct(p) { const ok = p.hrs.filter(x => x.ok && x.E && x.E.h && x.E.hp); const h = sum(ok.map(x => x.E.h)), hp = sum(ok.map(x => x.E.hp)); return h && hp ? hp / h * 100 : null; }
+  // ¿es realista cerrar en meta? lo que necesita contra su normal del cuadrante
+  // si la gente va en ritmo (JPH ≥ 95% de la meta), el resultado depende de la carga: se calcula la densidad que haría falta
+  function liveReal(p, cl, wh) {
+    if (!cl || cl.need <= 0 || cl.need >= 999 || p.base.pct == null) return null;
+    const gap = cl.need - p.base.pct, r = wh ? rdx(p.cur, wh, p.k) : null;
+    if (r && r.pace >= 95) { const dn = cl.need / r.pace * 100; return { ok: gap <= 10, gap, load: true, pace: r.pace, densNeed: dn - 100, densNow: r.dens - 100 }; }
+    return { ok: gap <= 10, gap, load: false };
+  }
+  const loadTxt = rl => `depende de la carga: con el ritmo actual (${f1(rl.pace)}%), cierra en meta si la densidad de lo que resta llega a ${sgp(rl.densNeed, 0)} contra la meta (hoy ${sgp(rl.densNow, 0)})`;
+  const liveMix = (wh, p) => { const r = rdx(p.cur, wh, p.k); return rdxIsMix(r) ? ` Es mezcla: JPH al ${f1(r.pace)}% de la meta; no es desempeño.` : ''; };
+  function liveBriefX(M, p) {
+    const c = liveClose(M, p), rl = liveReal(p, c, M.wh), cp = closedPct(p), r = rdx(p.cur, M.wh, p.k), o = [];
+    if (cp != null && p.cur.pct != null && Math.abs(cp - p.cur.pct) >= 3) o.push(`solo horas cerradas ${f1(cp)}%`);
+    if (r) o.push(`ritmo JPH ${f1(r.pace)}% · densidad ${fSign(r.densPts)} pts → ${RDX_L[rdxCls(r)]}`);
+    if (c) o.push(`${c.n < 3 ? 'cierre preliminar' : 'cierre estimado'} ${f1(c.proj)}%${c.need <= 0 ? ' (meta asegurada)' : ` (necesita ${f1(c.need)}% en lo que resta${rl ? (rl.load && c.need > c.lastPct ? ': ' + loadTxt(rl) : rl.ok ? ': realista' : `: no realista, ${f1(rl.gap)} pts arriba de su normal`) : ''})`}${c.projX != null ? ` · sin la hora ⚡ ~${f1(c.projX)}%` : ''}`);
+    if (p.hiH && p.hiH.length) o.push(`⚡ posible atípica alta: ${p.hiH.map(x => x.w.lbl.split('–')[0] + ' ' + f1(x.ePct) + '%').join(', ')} (revisar en FCLM)`);
+    return o.length ? ' · ' + o.join(' · ') : '';
   }
   function live3(M, p, LP) {
     const el = Math.max(M.el, 0.25), hasPlan = p.cur.pct != null, rem = Math.max(0, M.tot - M.el);
@@ -2604,12 +3048,24 @@
     if (bh.length) ex.push(`☕ Break descontado (paro justificado, no cuenta en la proyección ni en alertas): ${js.length ? js.map(z => `producción parada ${z.lbl} (${z.min} min)`).join(', ') : 'horario ' + [...new Set(bh.flatMap(x => x.sbr.map(b => b.lbl)))].join(', ')}${(t => t ? '; sin el break: ' + t : '')(bh.filter(x => x.prod && x.ePct != null && hasPlan).map(x => x.w.lbl.split('–')[0] + ' ' + f1(x.ePct) + '%').join(', '))}.`);
     if (p.paro.length) ex.push(`⚠ Paro sin break programado: ${p.paro.map(z => `${z.lbl} (${z.min} min)`).join(', ')}. Revisa si faltó carga, gente o sistema.`);
     if (p.odd.length) ex.push(`${p.odd.length === 1 ? 'La hora' : 'Las horas'} ${p.odd.map(x => x.w.lbl + ' (' + (hasPlan ? f1(x.pct) + '%' : f1(x.r) + '/h') + ')').join(', ')} ${p.odd.length === 1 ? 'salió atípica y no se usó' : 'salieron atípicas y no se usaron'} en la proyección; conviene revisarla en FCLM.`);
+    const cp = closedPct(p);
+    if (p.hiH && p.hiH.length && hasPlan && p.base.pct != null) ex.push(`⚡ ${p.hiH.length === 1 ? 'La hora' : 'Las horas'} ${p.hiH.map(x => x.w.lbl + ' (' + f1(x.ePct) + '%)').join(', ')} ${p.hiH.length === 1 ? 'va' : 'van'} más de 50 pts arriba de lo normal (${f1(p.base.pct)}%): puede ser real (carga muy densa) o horas que faltan por cargar o están en otra función. Revísala en FCLM antes de confiar en el cierre.`);
+    if (cp != null && hasPlan && Math.abs(cp - p.cur.pct) >= 3) ex.unshift(`Solo con horas cerradas va en ${f1(cp)}%; el acumulado (${f1(p.cur.pct)}%) incluye la hora que FCLM sigue cargando, así que todavía puede moverse.`);
+    const rx = rdx(p.cur, M.wh, p.k);
+    if (rx) ex.unshift(`Ritmo vs densidad (acumulado): ${rdxTxt(rx, 1, 'hasta ahora')}${rdxIsMix(rx) && hasPlan && p.cur.pct >= 100 ? ' → la densidad le quita algo, pero el ritmo lo compensa y va en meta.' : rdxIsMix(rx) ? ` → es mezcla: la gente va en ritmo; no muevas gente por esto y escálalo (a este paso ~${fInt(rx.mixH / el * M.tot)} h en el turno).` : rx.pace < 95 ? ' → el ritmo sí está bajo: revisar flujo, paros y gente.' : '.'}`);
+    const ind = (IND[M.wh] || []).find(x => x.k === p.k), snap = M.s ? GS.get(skey(M.wh, 'T' + M.s.sh, M.s.date)) : null;
+    if (ind && snap && snap.p) {
+      const parts = ind.ind.map(j => ({ n: (procOf(M.wh, j) || { n: j }).n, h: (snap.p[j] && snap.p[j].h) || 0 })).filter(x => x.h >= 0.5).sort((a, b) => b.h - a.h);
+      const ih = sum(parts.map(x => x.h)), t = p.cur.h || 0;
+      if (parts.length && t) ex.push(`Horas indirectas: ${parts.map(x => x.n + ' ' + f1(x.h) + ' h').join(', ')} = ${f1(ih / (ih <= t ? t : t + ih) * 100)}% de las horas del proceso. Es lo primero que se puede pasar a trabajo directo.`);
+    }
     const fl = LP && LP.rows.find(r => r.f.wh === M.wh && (r.f.act.p ? r.f.act.p.includes(p.k) : r.f.act.fr === p.k));
     if (fl && fl.x.v != null && fl.x.pExp) ex.push(`Plan semanal (${fl.f.n}): ${fInt(fl.x.v)} de ${fInt(fl.x.pExp)} ${fl.f.u} esperadas a esta hora (${f1(fl.x.pct)}%).`);
     const L = explain3({ name: M.wh + ' · ' + p.pr.n, cur: Object.assign(norm(p.cur, el), { dhv: p.cur.dhv }), prev, prevLbl: 'lo normal de ' + M.qs.join('/'),
-      per: 'hora', perP: 'h', horizon: Math.max(1, Math.round(rem)), vals, dhPer: dhs.length ? avg(dhs) : null, extraWhy: ex.join(' ') });
-    const cl = liveClose(M, p);
-    if (cl) L[2] = { k: 'Hacia dónde', lvl: cl.proj >= 100 ? 'good' : 'bad', t: `Quedan ${f1(cl.rem)} h. ${cl.n ? `Si sigue al ritmo de ${cl.n === 1 ? 'la última hora cerrada' : 'las últimas ' + cl.n + ' h cerradas'} (${f1(cl.lastPct)}%)` : `Si sigue al ritmo del acumulado (${f1(cl.lastPct)}%)`}, cierra el turno en ~${f1(cl.proj)}%${cl.pend.length ? ` (ya descuenta el break de ${cl.pend.map(b => b.lbl).join(' y ')})` : ''}. ` + (cl.need <= 0 ? 'La meta del turno ya está asegurada aunque no se produzca nada más.' : cl.need <= cl.lastPct ? `Para cerrar en meta basta con ${f1(cl.need)}% en lo que resta.` : `Para cerrar en meta se necesita ${f1(cl.need)}% en lo que resta: más de lo que van ${cl.n ? 'las últimas horas' : 'en el acumulado'}.`) };
+      per: 'hora', perP: 'h', horizon: Math.max(1, Math.round(rem)), skipVol: !!rx, vals, dhPer: dhs.length ? avg(dhs) : null, extraWhy: ex.join(' ') });
+    const cl = liveClose(M, p), rl = liveReal(p, cl, M.wh);
+    const realTxt = !cl || cl.need <= 0 || cl.need <= cl.lastPct || !rl ? '' : rl.load ? ` La gente va en ritmo, así que ${loadTxt(rl)}. No se recupera moviendo gente.` : rl.ok ? (rdxIsMix(rx) ? ` Su normal en ${M.qs.join('/')} es ${f1(p.base.pct)}%, pero como es mezcla solo se alcanza si mejora la densidad de la carga; la gente ya va en ritmo.` : ` Es alcanzable: su normal en ${M.qs.join('/')} es ${f1(p.base.pct)}%.`) : ` No es realista: es ${f1(rl.gap)} pts más que su normal (${f1(p.base.pct)}%); no se recupera con esfuerzo, enfoca la gente donde sí se puede recuperar.${rdxIsMix(rx) ? ' Como es mezcla, tampoco se recupera con más gente.' : ''}`;
+    if (cl) L[2] = { k: 'Hacia dónde', lvl: cl.proj >= 100 ? 'good' : 'bad', t: `${cl.n < 3 ? `Preliminar (solo ${cl.n} h confiables; mejora cuando entren más horas cerradas). ` : ''}Quedan ${f1(cl.rem)} h. ${cl.n ? `Si sigue al ritmo de ${cl.n === 1 ? 'la última hora cerrada' : 'las últimas ' + cl.n + ' h cerradas'} (${f1(cl.lastPct)}%)` : `Si sigue al ritmo del acumulado (${f1(cl.lastPct)}%)`}, cierra el turno en ~${f1(cl.proj)}%${cl.pend.length ? ` (ya descuenta el break de ${cl.pend.map(b => b.lbl).join(' y ')})` : ''}. ` + (cl.need <= 0 ? 'La meta del turno ya está asegurada aunque no se produzca nada más.' : cl.need <= cl.lastPct ? `Para cerrar en meta basta con ${f1(cl.need)}% en lo que resta.` : `Para cerrar en meta se necesita ${f1(cl.need)}% en lo que resta: más de lo que van ${cl.n ? 'las últimas horas' : 'en el acumulado'}.`) + realTxt + (cl.projX != null ? ` Sin la hora ⚡ (últimas horas en ${f1(cl.lastX)}%) cerraría en ~${f1(cl.projX)}%${cl.need > 0 ? (cl.need <= cl.lastX ? ', todavía en meta' : ', abajo de la meta') : ''}.` : '') };
     if (rem < 0.25) L[2] = { k: 'Hacia dónde', lvl: 'info', t: `Turno cerrado${hasPlan ? ` con ${f1(p.cur.pct)}% de la meta` : ''}${hasPlan && prev && prev.pct != null ? ` (${fSign(p.cur.pct - prev.pct)} pts contra lo normal)` : ''}. Para compararlo con otros turnos usa 🔎 Enfoque.` };
     return L;
   }
@@ -2620,7 +3076,7 @@
       const M = liveModel(s, wh); if (M.el < 2) continue;
       for (const p of M.procs) {
         if (p.cur.pct != null && p.cur.h >= 3 && p.cur.pct < thr)
-          out.push({ key: wh + '|' + p.k + '|acum', lvl: 'bad', t: `${wh} ${p.pr.n}: va en ${f1(p.cur.pct)}% de la meta en el turno${p.base.pct != null ? ` (lo normal: ${f1(p.base.pct)}%)` : ''}.` });
+          out.push({ key: wh + '|' + p.k + '|acum', lvl: 'bad', t: `${wh} ${p.pr.n}: va en ${f1(p.cur.pct)}% de la meta en el turno${p.base.pct != null ? ` (lo normal: ${f1(p.base.pct)}%)` : ''}.${liveMix(wh, p)}` });
         else if (p.recent && p.recent.pct != null && p.recent.h >= 1.5 && p.recent.pct < thr && (p.base.pct == null || p.recent.pct < p.base.pct - 10))
           out.push({ key: wh + '|' + p.k + '|h' + p.last.w.i, lvl: 'warn', t: `${wh} ${p.pr.n}: ${p.recent.n === 1 ? 'la última hora cerrada' : 'las últimas ' + p.recent.n + ' h cerradas'} (${p.recent.lbl}) ${p.recent.n === 1 ? 'bajó' : 'bajaron'} a ${f1(p.recent.pct)}%${p.base.pct != null ? ` (lo normal: ${f1(p.base.pct)}%)` : ''}.` });
       }
@@ -2727,13 +3183,13 @@
     const alertHtml = alerts.length ? `<div class="fct-warn"><b>🔴 ${alerts.length} alerta${alerts.length > 1 ? 's' : ''} del turno</b>${alerts.map(a => `<div>• ${esc(a.t)}</div>`).join('')}</div>` : '';
     const kpLive = (M, p) => {
       const v = p.cur.pct, hasP = v != null, d = hasP && p.base.pct != null ? v - p.base.pct : null, cl = liveClose(M, p);
-      const ic = (p.paro.length ? ' <span title="Paro sin break programado">⚠</span>' : '') + (p.hrs.some(x => x.brk && x.o) ? ' <span title="Hubo break: no cuenta en la proyección ni en alertas">☕</span>' : '') + (p.wait.length ? ' <span title="FCLM aún carga la última hora">⏳</span>' : '');
+      const ic = (p.paro.length ? ' <span title="Paro sin break programado">⚠</span>' : '') + (p.hrs.some(x => x.brk && x.o) ? ' <span title="Hubo break: no cuenta en la proyección ni en alertas">☕</span>' : '') + (p.wait.length ? ' <span title="FCLM aún carga la última hora">⏳</span>' : '') + (p.hiH && p.hiH.length ? ` <span title="Posible hora atípica alta: ${p.hiH.map(x => x.w.lbl + ' ' + f1(x.ePct) + '%').join(', ')}">⚡</span>` : '');
       const nrm = hasP ? (p.base.pct != null ? `normal ${f1(p.base.pct)}% <b style="color:${d >= 0 ? LV.good : LV.bad}">(${fSign(d)} pts)</b>` : 'normal —') : (p.base.r ? `normal ${f1(p.base.r)}/h` : 'normal —');
-      const fin = cl ? `cierre ~${f1(cl.proj)}% · ${cl.need <= 0 ? '<b style="color:' + LV.good + '">meta asegurada</b>' : 'necesita ' + f1(cl.need) + '%'}` : closed ? 'turno cerrado' : hasP ? 'cierre: —' : 'sin meta';
+      const rl = liveReal(p, cl, M.wh), rx = rdx(p.cur, M.wh, p.k), fin = cl ? `${cl.n < 3 ? 'prelim. ' : ''}cierre ~${f1(cl.proj)}% · ${cl.need <= 0 ? '<b style="color:' + LV.good + '">meta asegurada</b>' : 'necesita ' + f1(cl.need) + '%' + (rl && rl.load && cl.need > cl.lastPct ? ' <b style="color:' + LV.warn + '" title="' + esc(loadTxt(rl)) + '">depende de la carga</b>' : rl && !rl.ok ? ' <b style="color:' + LV.bad + '">no realista</b>' : '')}${cl.projX != null ? ` · sin ⚡ ~${f1(cl.projX)}%` : ''}` : closed ? 'turno cerrado' : hasP ? 'cierre: —' : 'sin meta';
       return `<div class="fct-kpi" style="border-left-color:${hasP ? semColor(v) : '#0a84ff'}" title="${fInt(p.cur.v)} u · ${f1(p.cur.h)} h"><div class="fct-kn" title="${esc(p.pr.d)}">${esc(p.pr.n)}${ic}</div>
         <div class="fct-kv" style="color:${hasP ? semColor(v) : '#f5f5f7'}">${hasP ? f1(v) + '%' : f1(p.cur.r)}</div>
         <div class="fct-ks">${hasP ? 'del turno · ' : 'rate/h · '}${nrm}</div>
-        <div class="fct-ks">${fin}</div></div>`;
+        <div class="fct-ks">${fin}</div>${rx ? `<div class="fct-ks" title="Ritmo = JPH contra la meta JPH · densidad = puntos que la mezcla quita o suma">ritmo ${f1(rx.pace)}% · dens ${fSign(rx.densPts)} pts · <b style="color:${rdxCls(rx) === 'ok' ? LV.good : rdxCls(rx) === 'mezcla' ? LV.warn : LV.bad}">${RDX_L[rdxCls(rx)]}</b></div>` : ''}</div>`;
     };
     const heads = MS.map(M => {
       if (!M.procs.length) return `<div class="fct-sec">${M.wh}: sin actividad en este turno.</div>`;
@@ -2843,9 +3299,151 @@
     const hph = p.cur.h / M.el, paid = p.paidBrk == null ? 1 : Math.min(1, p.paidBrk), work = Math.max(0, rem - brkRem);
     const hp = p.cur.pct / 100 * p.cur.h, remH = hph * (work + brkRem * paid), prodH = hph * work;
     const n = p.recent && p.recent.pct != null ? p.recent.n : 0, lastPct = n ? p.recent.pct : p.cur.pct;
-    const proj = (hp + prodH * lastPct / 100) / (p.cur.h + remH) * 100;
+    const pj = lp => (hp + prodH * lp / 100) / (p.cur.h + remH) * 100, proj = pj(lastPct);
     const need = prodH > 0 ? (p.cur.h + remH - hp) / prodH * 100 : (hp >= p.cur.h + remH ? 0 : 999);
-    return { rem, remH, n, lastPct, proj, need: Math.min(need, 999), pend };
+    const rx = p.recentX && p.recentX.pct != null ? p.recentX : null;
+    return { rem, remH, n, lastPct, proj, need: Math.min(need, 999), pend, projX: rx ? pj(rx.pct) : null, lastX: rx ? rx.pct : null };
+  }
+
+
+  /* =====================================================================
+   *  📣 PLANEACIÓN: lo que no se arregla en piso, listo para escalar
+   *   1) horas perdidas por densidad (mezcla) por proceso y turno, en HC, con la meta de rate de la carga real
+   *   2) metas a revisar: procesos ≥ CFG.highPct sostenido (con horas de Support)
+   *   3) horas perdidas por ritmo: esto sí es de piso
+   * ===================================================================== */
+  const PS = Object.assign({ node: 'AMB', wk: '' }, GS.get('plnUI', {}));
+  const savePS = () => GS.set('plnUI', { node: PS.node, wk: PS.wk });
+  const PLN_MINH = 20;   // horas mínimas en la semana para "metas a revisar"
+  const PLN_MINHC = 0.5; // HC por turno mínimos para listar horas por densidad o por ritmo (menos que eso es ruido)
+  const plnWeek = () => { const cur = iso(weekStart(today0())); if (!PS.wk || PS.wk > cur) PS.wk = iso(addDays(weekStart(today0()), -7)); return PS.wk; };
+  const plnEnd = ws => iso(addDays(parseISO(ws), 6));
+  const plnNodes = () => (PS.node === 'AMB' ? CFG.nodes : [PS.node]).filter(wh => NODES[wh]);
+  const plnPrev = ws => [1, 2, 3, 4].map(i => iso(addDays(parseISO(ws), -7 * i)));
+  const shN = sh => sh === 'D' ? '☀ Día' : '🌙 Noche';
+  const wkLbl = ws => pLabel('W', ws, true) + ' (' + parseISO(ws).getDate() + '-' + MES[parseISO(ws).getMonth()] + ' → ' + parseISO(plnEnd(ws)).getDate() + '-' + MES[parseISO(plnEnd(ws)).getMonth()] + ')';
+  const hcPer = (hrs, n, sh) => n ? hrs / n / shLen(sh) : null;
+  // ⚖ un proceso con meta JPH, una semana y un turno: se suma turno por turno (solo turnos con Function Rollup)
+  function plnMix(wh, k, ws, sh) {
+    const f = frOf(wh, k); if (!f || f.kind !== 'JPH' || !f.plan) return null;
+    const T = finSnaps(wh, 'T' + sh, ws, plnEnd(ws)).map(s => ({ s, r: rdx(aggSnaps([s], k), wh, k) })).filter(x => x.r);
+    if (!T.length) return null;
+    const A = aggSnaps(T.map(x => x.s), k), r = rdx(A, wh, k); if (!r) return null;
+    const uj = A.fj ? A.v / A.fj : null, ujM = A.hp ? A.v / A.hp / f.plan : null;
+    return { wh, k, sh, ws, n: T.length, A, r, f, pr: procOf(wh, k), mixH: sum(T.map(x => x.r.mixH)), paceH: sum(T.map(x => x.r.paceH)),
+      nMix: T.filter(x => rdxIsMix(x.r)).length, nPace: T.filter(x => x.r.pace < 95).length, uj, ujM, densV: uj && ujM ? (uj / ujM - 1) * 100 : null,
+      rateM: A.hp ? A.v / A.hp : null, rateEq: uj ? f.plan * uj : null,
+      worst: T.slice().sort((a, b) => b.r.mixH - a.r.mixH).filter(x => x.r.mixH >= 1).slice(0, 2).map(x => `${dLbl(x.s.start, sh)} −${hh(x.r.mixH)} h`),
+      worstP: T.slice().sort((a, b) => b.r.paceH - a.r.paceH).filter(x => x.r.paceH >= 1).slice(0, 2).map(x => `${dLbl(x.s.start, sh)} ${f1(x.r.pace)}%`) };
+  }
+  function plnData() {
+    const ws = plnWeek(), we = plnEnd(ws), prevW = plnPrev(ws), S0 = allSnaps(), mix = [], pace = [], meta = [], minor = { mix: 0, pace: 0 };
+    let nSh = 0;
+    for (const wh of plnNodes()) {
+      nSh = Math.max(nSh, finSnaps(wh, 'TD', ws, we).length + finSnaps(wh, 'TN', ws, we).length);
+      for (const f of NODES[wh].fr) for (const sh of ['D', 'N']) {
+        const m = plnMix(wh, f.k, ws, sh); if (!m) continue;
+        m.prev = prevW.map(w => { const x = plnMix(wh, f.k, w, sh); return x ? { w, mixH: x.mixH, n: x.n } : null; }).filter(Boolean);
+        const big = (hrs, n) => hcPer(hrs, n, sh) >= PLN_MINHC;
+        let run = 0; for (const p of m.prev) { if (big(p.mixH, p.n)) run++; else break; }
+        m.run = big(m.mixH, m.n) ? run + 1 : 0;
+        if (big(m.mixH, m.n)) mix.push(m); else if (m.mixH >= 1) minor.mix++;
+        if (big(m.paceH, m.n)) pace.push(m); else if (m.paceH >= 1) minor.pace++;
+      }
+      for (const pr of NODES[wh].procs) {
+        if (pr.rc || INDK.has(pr.k)) continue;
+        const SD = finSnaps(wh, 'TD', ws, we), SN = finSnaps(wh, 'TN', ws, we), A = aggSnaps(SD.concat(SN), pr.k);
+        if (A.pct == null || A.hpH < PLN_MINH) continue;
+        const PW = prevW.map(w => { const s = S0[skey(wh, 'W', w)]; const B = s && !s.empty ? aggSnaps([s], pr.k) : null; return B && B.pct != null ? { w, pct: B.pct, r: B.r } : null; }).filter(Boolean);
+        const all = [A.pct].concat(PW.map(x => x.pct)), av = avg(all), hi = CFG.highPct || 120;
+        if (A.pct < hi || all.length < 3 || av < hi) continue;
+        const sm = SUPMAP[pr.k], sup = sm ? aggSnaps(SD.concat(SN), sm[0]) : null, supH = sup && sup.h ? sup.h : 0;
+        const byS = [['D', SD], ['N', SN]].map(([sh, L]) => { const B = aggSnaps(L, pr.k); return B.pct != null ? { sh, n: L.length, pct: B.pct, dh: B.dh } : null; }).filter(Boolean);
+        meta.push({ wh, k: pr.k, pr, A, PW, av, all, byS, r: rdx(A, wh, pr.k), supH, supIn: sm ? sm[1] : null, supN: sm ? (procOf(wh, sm[0]) || {}).n : null,
+          pctSup: sm && !sm[1] && supH ? A.hp / (A.hpH + supH) * 100 : null, rateM: A.hp ? A.v / A.hp : null, rateAvg: avg([A.r].concat(PW.map(x => x.r))) });
+      }
+    }
+    mix.sort((a, b) => b.mixH - a.mixH); pace.sort((a, b) => b.paceH - a.paceH); meta.sort((a, b) => (b.A.dh || 0) - (a.A.dh || 0));
+    const cur = ws === iso(weekStart(today0()));
+    return { ws, we, prevW, mix, pace, meta, nSh, cur, minor,
+      tot: { mixH: sum(mix.map(m => m.mixH)), mixHC: sum(mix.map(m => hcPer(m.mixH, m.n, m.sh))), metaH: sum(meta.map(m => Math.max(0, m.A.dh || 0))), paceH: sum(pace.map(m => m.paceH)), paceHC: sum(pace.map(m => hcPer(m.paceH, m.n, m.sh))) } };
+  }
+  // textos (los mismos en pantalla y en Copiar)
+  const plnMixTxt = m => {
+    const hc = hcPer(m.mixH, m.n, m.sh), hist = m.prev.length ? ' Semanas anteriores: ' + m.prev.map(p => `${pLabel('W', p.w, true)} ${p.mixH >= 1 ? '−' + hh(p.mixH) : p.mixH <= -1 ? '+' + hh(-p.mixH) : '0'} h`).join(', ') + '.' : '';
+    return `−${hh(m.mixH)} h por densidad en ${m.n} turnos (≈ ${f1(hc)} HC por turno de ${shLen(m.sh)} h). La carga trae ${f1(m.uj)} unidades por job contra ${f1(m.ujM)} que asume la meta (${sgp(m.densV)}); la gente va en ritmo ${f1(m.r.pace)}% (JPH ${f1(m.r.jph)} contra ${m.r.meta}). Mezcla en ${m.nMix} de ${m.n} turnos${m.worst.length ? ' (peores: ' + m.worst.join(', ') + ')' : ''}.${m.run >= 2 ? ` ${m.run}ª semana seguida.` : ''}${hist}`;
+  };
+  const plnMixAsk = m => `Pedir: que el plan de ${m.pr.n} ${shN(m.sh)} considere la densidad real (≈ ${f1(hcPer(m.mixH, m.n, m.sh))} HC más por turno) o revisar la meta: con esta carga el rate que corresponde es ~${fInt(m.rateEq)} u/h contra ${fInt(m.rateM)} de la meta actual.${m.r.pace < 95 ? ' Ojo: además va bajo en ritmo (ver "Lo que sí es de piso").' : ''}`;
+  const plnMetaTxt = m => {
+    const sh = m.byS.map(x => `${shN(x.sh)} ${f1(x.pct)}%`).join(' · '), dh = m.A.dh || 0, n = sum(m.byS.map(x => x.n)) || 1;
+    const why = [];
+    if (m.r && m.r.pace >= 115) why.push(`el ritmo va en ${f1(m.r.pace)}% de la meta JPH (la meta JPH parece baja)`);
+    if (m.r && m.r.dens >= 115) why.push(`la carga trae más unidades por job de lo que asume la meta (+${f1(m.r.dens - 100)}%)`);
+    if (m.supH && m.pctSup != null) why.push(`${m.supN || 'Support'} suma ${hh(m.supH)} h aparte; contándolas quedaría en ${f1(m.pctSup)}%`);
+    else if (m.supH && m.supIn) why.push(`incluye ${hh(m.supH)} h de ${m.supN || 'Support'} (${f1(m.supH / m.A.h * 100)}% de sus horas)`);
+    return `${f1(m.A.pct)}% en la semana (${sh}); ${f1(m.av)}% promedio en ${m.all.length} semanas. Rate real ~${fInt(m.A.r)} u/h contra meta ${fInt(m.rateM)} u/h${m.rateAvg ? ` (promedio real ${fInt(m.rateAvg)})` : ''}. Gana ${hh(Math.max(0, dh))} h en la semana: si la meta está baja, el plan asigna ≈ ${f1(Math.max(0, dh) / n / hcLen(''))} HC de más por turno.${why.length ? ' ' + why.join('; ') + '.' : ''}`;
+  };
+  const plnMetaAsk = m => `Pedir: revisar la meta de ${m.pr.n}${m.supH && m.pctSup != null && m.pctSup < (CFG.highPct || 120) ? ` y primero confirmar que las horas de ${m.supN || 'Support'} estén bien cargadas (con ellas ya no se ve tan arriba)` : ''}. Mientras tanto, esas horas se pueden prestar a un proceso corto de gente del mismo turno.`;
+  const plnPaceTxt = m => `−${hh(m.paceH)} h por ritmo en ${m.n} turnos (≈ ${f1(hcPer(m.paceH, m.n, m.sh))} HC por turno): JPH ${f1(m.r.jph)} contra ${m.r.meta} (${f1(m.r.pace)}%). Ritmo bajo en ${m.nPace} de ${m.n} turnos${m.worstP.length ? ' (peores: ' + m.worstP.join(', ') + ')' : ''}. Esto sí es de piso: revisar Rate por AA y el Enfoque de esos turnos.`;
+  const hNeg = v => v >= 0.5 ? '−' + hh(v) + ' h' : '0 h';
+  const minorTxt = n => n ? ` (${n} proceso-turno más con menos de ${PLN_MINHC} HC por turno)` : '';
+  const plnName = m => `${m.wh} · ${m.pr ? m.pr.n : m.k}${m.sh ? ' · ' + shN(m.sh) : ''}`;
+  function plnJobs() {
+    const ws = plnWeek(), nodes = plnNodes(), fk = [...new Set(nodes.flatMap(wh => NODES[wh].fr.map(f => f.k)))];
+    const a = plnPrev(ws)[3];
+    return rangeJobs(nodes, ['TD', 'TN'], a, plnEnd(ws), { frKeys: fk }).concat(rangeJobs(nodes, ['W'], a, plnPrev(ws)[0]));
+  }
+  function plnHtml(D) {
+    const kp = (n, v, sub, c) => `<div class="fct-kpi" style="border-left-color:${c}"><div class="fct-kn">${n}</div><div class="fct-kv" style="color:${c}">${v}</div><div class="fct-ks">${sub}</div></div>`;
+    const row = (m, t, ask, c) => `<div class="fct-s3r" style="grid-template-columns:200px 1fr"><b>${esc(plnName(m))}</b><span><i style="background:${c}"></i>${esc(t)}${ask ? `<br><span style="color:#f5f5f7">➜ ${esc(ask)}</span>` : ''}</span></div>`;
+    const card = (t, c, inner, empty) => `<div class="fct-s3" style="border-left-color:${c};margin-top:10px"><div class="fct-insh" style="color:${c}">${t}</div>${inner || `<div class="fct-s3r" style="grid-template-columns:1fr"><span><i style="background:${LV.good}"></i>${esc(empty)}</span></div>`}</div>`;
+    return `<div class="fct-kpis" style="margin-top:8px">
+        ${kp('⚖ Por densidad (mezcla)', hNeg(D.tot.mixH), D.mix.length ? `≈ ${f1(D.tot.mixHC)} HC por turno · ${D.mix.length} proceso-turno` : 'sin horas perdidas por mezcla', D.mix.length ? LV.bad : LV.good)}
+        ${kp('🎯 Metas a revisar', String(D.meta.length), D.meta.length ? `+${hh(D.tot.metaH)} h ganadas (≥ ${CFG.highPct || 120}% sostenido)` : 'ninguna meta parece baja', D.meta.length ? LV.warn : LV.good)}
+        ${kp('🏃 Por ritmo (piso)', hNeg(D.tot.paceH), D.pace.length ? `≈ ${f1(D.tot.paceHC)} HC por turno · no es de planeación` : 'la gente va en ritmo', D.pace.length ? LV.warn : LV.good)}
+      </div>
+      ${card('⚖ 1. Horas perdidas por densidad: la carga, no la gente (para planeación)', LV.bad, D.mix.map(m => row(m, plnMixTxt(m), plnMixAsk(m), LV.bad)).join(''), 'Ningún proceso con meta JPH perdió horas por mezcla esta semana' + minorTxt(D.minor.mix) + '.')}${D.mix.length && D.minor.mix ? `<div class="fct-note">Además${minorTxt(D.minor.mix).replace(/[()]/g, '')}.</div>` : ''}
+      ${card('🎯 2. Metas a revisar (sostenido ≥ ' + (CFG.highPct || 120) + '%)', LV.warn, D.meta.map(m => row(m, plnMetaTxt(m), plnMetaAsk(m), LV.warn)).join(''), 'Ningún proceso va arriba de ' + (CFG.highPct || 120) + '% de forma sostenida.')}
+      ${card('🏃 3. Lo que sí es de piso: horas perdidas por ritmo', '#64d2ff', D.pace.map(m => row(m, plnPaceTxt(m), '', '#64d2ff')).join(''), 'Ningún proceso con meta JPH perdió horas por ritmo' + minorTxt(D.minor.pace) + '.')}
+      <div class="fct-note" style="margin-top:8px">Solo turnos cerrados de la semana (sin fuera de turno). Densidad y ritmo solo en procesos con meta JPH del Function Rollup (${esc(plnNodes().map(wh => wh + ': ' + NODES[wh].fr.filter(f => f.kind === 'JPH').map(f => (procOf(wh, f.k) || {}).n + ' ' + frOf(wh, f.k).plan).join(', ')).join(' · '))}). HC por turno = horas ÷ turnos ÷ duración del turno (Day ${shLen('D')} h, Night ${shLen('N')} h). La "meta de rate con la carga real" es una referencia para la discusión, no una meta oficial.</div>`;
+  }
+  function openPln() {
+    const { fresh } = modal('fct-pln', '');
+    if (fresh) onSync(end => { const m = document.getElementById('fct-pln'); if (!m || m.style.display === 'none') return; if (end || SYNC.done % 10 === 0) renderPln(); });
+    renderPln();
+  }
+  function renderPln() {
+    const mo = document.getElementById('fct-pln'); if (!mo || mo.style.display === 'none') return;
+    const body = mo.querySelector('.fct-body'), keep = body.scrollTop, D = plnData(), jobs = SYNC.running ? [] : plnJobs();
+    const acts = mo.querySelector('.fct-acts');
+    acts.innerHTML = `<span class="fct-sync">${esc(syncStatus())}</span><button class="fct-btn pri${jobs.length ? ' pulse' : ''}" data-a="ref" title="Descarga los turnos (y semanas) que falten de la semana elegida y las 4 anteriores">${SYNC.running ? '⏹ Detener' : '⟳ Actualizar datos'}${jobs.length ? ` (${jobs.length} por bajar)` : ''}</button>`;
+    acts.querySelector('[data-a=ref]').onclick = () => {
+      if (SYNC.running) { SYNC.cancel = true; toast('Deteniendo después de las consultas en curso…'); return; }
+      const j = plnJobs(); if (!j.length) return toast('Ya están todos los turnos de esas semanas.');
+      sync({ jobs: j });
+    };
+    const wks = Array.from({ length: 5 }, (_, i) => iso(addDays(weekStart(today0()), -7 * i)));
+    const seg = (g, opts, cur) => `<div class="fct-seg" data-g="${g}">${opts.map(o => `<button data-v="${o[0]}" class="${o[0] === cur ? 'on' : ''}">${o[1]}</button>`).join('')}</div>`;
+    body.innerHTML = `<div class="fct-bar"><span class="fct-lb">Nodo</span>${seg('node', [['AMB', 'Ambos']].concat(CFG.nodes.map(n => [n, n])), PS.node)}
+        <span class="fct-lb">Semana</span>${seg('wk', wks.map((w, i) => [w, pLabel('W', w, true) + (i === 0 ? ' (en curso)' : '')]), D.ws)}</div>
+      <div class="fct-note">📣 <b>${esc(wkLbl(D.ws))}</b> · ${D.nSh} turnos cerrados${D.cur ? ' (semana en curso: los números todavía cambian)' : ''}. Aquí va lo que no se arregla moviendo gente, con su número en horas y HC para escalarlo.${jobs.length ? ` <b style="color:${LV.warn}">Faltan ${jobs.length} reportes: pulsa ⟳ Actualizar datos.</b>` : ''}</div>
+      ${D.nSh ? plnHtml(D) : `<div class="fct-ins" style="margin-top:10px">No hay turnos cerrados de esa semana. Pulsa ⟳ Actualizar datos.</div>`}`;
+    body.querySelectorAll('.fct-seg').forEach(g => g.querySelectorAll('button').forEach(b => b.onclick = () => { PS[g.dataset.g] = b.dataset.v; savePS(); renderPln(); }));
+    body.scrollTop = keep;
+  }
+  function briefPln() {
+    const D = plnData(); if (!D.nSh) return null;
+    const L = [`# FCLM · Para planeación · ${wkLbl(D.ws)} · ${plnNodes().join(' + ')}`,
+      `${D.nSh} turnos cerrados${D.cur ? ' (semana en curso)' : ''}. Densidad ${hNeg(D.tot.mixH)}${D.mix.length ? ` (≈ ${f1(D.tot.mixHC)} HC por turno)` : ''} · metas a revisar: ${D.meta.length} · ritmo (piso) ${hNeg(D.tot.paceH)}.`, '',
+      '## 1. Horas perdidas por densidad (la carga, no la gente)'];
+    if (D.mix.length) D.mix.forEach(m => L.push(`- ${plnName(m)}: ${plnMixTxt(m)}`, `  ${plnMixAsk(m)}`)); else L.push('- Ninguna.');
+    if (D.minor.mix) L.push(`- Además${minorTxt(D.minor.mix).replace(/[()]/g, '')}.`);
+    L.push('', `## 2. Metas a revisar (≥ ${CFG.highPct || 120}% sostenido)`);
+    if (D.meta.length) D.meta.forEach(m => L.push(`- ${plnName(m)}: ${plnMetaTxt(m)}`, `  ${plnMetaAsk(m)}`)); else L.push('- Ninguna.');
+    L.push('', '## 3. Lo que sí es de piso (horas perdidas por ritmo)');
+    if (D.pace.length) D.pace.forEach(m => L.push(`- ${plnName(m)}: ${plnPaceTxt(m)}`)); else L.push('- Ninguna.');
+    L.push('', `Cómo se calcula: horas por densidad = jobs ÷ meta JPH − Hrs @ Plan; por ritmo = horas − jobs ÷ meta JPH (turno por turno). HC por turno = horas ÷ turnos ÷ duración (Day ${shLen('D')} h, Night ${shLen('N')} h). Meta de rate con la carga real = meta JPH × unidades por job reales (referencia, no meta oficial).`);
+    return L;
   }
 
   /* =====================================================================
@@ -2857,10 +3455,15 @@
     const SER = buildSER(sel).slice(0, 8), M = METRICS[ST.metric], sfx = M.u === '%' ? '%' : M.u === 'h' ? ' h' : '';
     if (!SER.length) return null;
     const L = [`# FCLM Tendencias · ${nodes.join(' + ')} · vista ${{ M: 'mensual', W: 'semanal', D: 'diaria' }[ST.span]}${mode !== 'ALL' ? ' · ' + (SHIFT_OPTS.find(o => o[0] === mode) || [0, mode])[1] : ''}`, `Rango: ${ST.from} → ${ST.to} · Métrica: ${M.n} (${M.d})`, ''];
+    const prSp = mode === 'DN' ? ['TD', 'TN'] : mode === 'ALL' ? [ST.span] : ['T' + mode], PRB = priorities(nodes, prSp, ST.from, ST.to);
+    L.push('## 🎯 Prioridades', ...(PRB.loss.length ? PRB.loss.map((d, i) => `${i + 1}. ${prioName(d)}: ${prioTxt(d)}`) : ['Ningún proceso con pérdida real y sostenida en el rango.']));
+    if (PRB.gain.length) L.push('', '## 💪 Dónde sobran horas', ...PRB.gain.map(d => `- ${prioName(d)}: ${gainTxt(d)}`));
+    L.push('');
     for (const x of SER) {
       const pts = x.d.filter(p => p.val != null).slice(-8);
-      L.push(`## ${nm(x)}`, `Últimos periodos: ${pts.map(p => pLabel(ST.span, p.start, true) + (p.final ? '' : '*') + ' ' + M.f(p.val) + sfx).join(' · ') || 'sin datos'}`);
+      L.push(`## ${nm(x)}`, `Últimos periodos: ${pts.map(p => pLabel(ST.span, p.start, true) + (p.final ? '' : '*' + cutTxt(p)) + ' ' + M.f(p.val) + sfx).join(' · ') || 'sin datos'}`);
       const s3 = summary3Series(x.s.wh, x.span, x.s.k, ST.from, ST.to); if (s3) s3.forEach(r => L.push(`- ${r.k}: ${r.t}`));
+      const RX = rdxRows(x); if (RX) L.push(`- Ritmo vs densidad (${rdxHead(RX)}): ${RX.rows.slice(-8).map(z => pLabel(x.span, z.st, true) + (z.fin ? '' : '*') + ' ritmo ' + f1(z.r.pace) + '% / dens ' + fSign(z.r.densPts) + ' pts').join(' · ')}`);
       L.push('');
     }
     if (nodes.length > 1 && mode !== 'DN') ST.sel.forEach(k => { const x = SER.find(z => z.s.k === k); const it = x && insightsNodes(k, x.span, ST.metric, ST.from, ST.to); if (it && it[0]) L.push(`${nodes.join(' vs ')} · ${it[0].t}`); });
@@ -2868,12 +3471,18 @@
   }
   function briefFocus() {
     fixFS(); const { wh, k, m } = FS, M = METRICS[m], pr = procOf(wh, k), sfx = M.u === '%' ? '%' : M.u === 'h' ? ' h' : '';
-    const PA = focusPeriod(FS.A), PB = FS.useB ? focusPeriod(FS.B) : null, v = P => aggVal(P.agg, m, wh, k), fv = x => x == null ? '—' : M.f(x) + sfx;
+    const PA = focusPeriod(FS.A), FB = focusB(), PB = FB.PB, bl = bLbl(PB), v = P => aggVal(P.agg, m, wh, k), fv = x => x == null ? '—' : M.f(x) + sfx;
+    const pt = P => M.sum && P.agg.n && v(P) != null ? ` · ${fv(perTurn(P, m, wh, k))} por turno` : '', lv = P => P.live.length ? ` · ${P.live.map(x => dLbl(x.date, x.sh)).join(', ')} en curso, no cuenta` : '';
     const L = [`# FCLM Enfoque · ${wh} · ${pr.n}${FS.q !== 'ALL' ? ' · ' + FS.q : ''}`, `Métrica: ${M.n} · días en que inicia el turno: ${FS.days.map(d => DAYN[d]).join(', ')}`,
-      `Periodo A ${FS.A.from} → ${FS.A.to}: ${fv(v(PA))} (${PA.agg.n} turnos${PA.miss ? `, ${PA.miss} sin descargar` : ''})`];
-    if (PB) L.push(`Periodo B ${FS.B.from} → ${FS.B.to}: ${fv(v(PB))} (${PB.agg.n} turnos${PB.miss ? `, ${PB.miss} sin descargar` : ''})`);
-    L.push('', 'Por cuadrante:');
-    PA.quads.forEach(z => { const zb = PB && PB.quads.find(y => y.q === z.q); L.push(`- ${z.q}: A ${fv(z.val)}${PB ? ` · B ${fv(zb ? zb.val : null)}` : ''}`); });
+      `Periodo A ${FS.A.from} → ${FS.A.to}: ${fv(v(PA))} (${PA.agg.n} turnos${pt(PA)}${PA.miss ? `, ${PA.miss} sin descargar` : ''}${lv(PA)})`];
+    if (PB) L.push(`Periodo ${bl} ${FS.B.from} → ${FS.B.to}: ${fv(v(PB))} (${PB.agg.n} turnos${pt(PB)}${PB.miss ? `, ${PB.miss} sin descargar` : ''}${lv(PB)})`);
+    if (FB.over) L.push(FB.same ? '⚠ A y B se enciman y B no tiene turnos fuera de A.' : `⚠ A y B se enciman: B se compara sin los días de A. B completo: ${fv(v(FB.full))} en ${FB.full.agg.n} turnos.`);
+    if (PB && M.sum && PB.agg.n && PA.agg.n !== PB.agg.n && v(PA) != null && v(PB) != null) L.push(`Cambio por turno (A − ${bl}): ${fSign(perTurn(PA, m, wh, k) - perTurn(PB, m, wh, k), M.f)}${sfx}`);
+    if (FS.q === 'ALL') L.push('', 'Por cuadrante' + (M.sum ? ' (por turno):' : ':'));
+    const qv = z => z.agg.n && z.val != null ? (M.sum ? z.val / z.agg.n : z.val) : null;
+    if (FS.q === 'ALL') PA.quads.forEach(z => { const zb = PB && PB.quads.find(y => y.q === z.q); L.push(`- ${z.q}: A ${fv(qv(z))} (${z.agg.n})${PB ? ` · ${bl} ${fv(zb ? qv(zb) : null)} (${zb ? zb.agg.n : 0})` : ''}${z.rx && z.agg.n ? ` · ⚖ A ritmo ${f1(z.rx.pace)}% / dens ${fSign(z.rx.densPts)} pts` : ''}${zb && zb.rx && zb.agg.n ? ` · ${bl} ritmo ${f1(zb.rx.pace)}% / dens ${fSign(zb.rx.densPts)} pts` : ''}`); });
+    const rxs = PA.rows.concat(PB ? PB.rows : []).filter(x => x.rx);
+    if (rxs.length) { L.push('', 'Ritmo vs densidad por turno:'); [['A', PA], [bl, PB]].forEach(([n, P]) => { if (P && P.rows.some(x => x.rx)) L.push(`- ${n}: ${P.rows.filter(x => x.rx).map(x => `${dLbl(x.date, x.sh)} ${x.a.dhv != null ? fSign(x.a.dhv) + ' h, ' : ''}ritmo ${f1(x.rx.pace)}% / dens ${fSign(x.rx.densPts)}`).join(' · ')}`); }); }
     const L3 = focus3(PA, PB); if (L3) { L.push('', 'En corto:'); L3.forEach(r => L.push(`- ${r.k}: ${r.t}`)); }
     return L;
   }
@@ -2894,13 +3503,13 @@
     if (!MS.some(M => M.procs.length)) return null;
     const L = [`# FCLM Turno en vivo · ${dLbl(s.date, s.sh)} (${s.sh === 'D' ? 'Day 07:00–19:00' : 'Night 19:00–05:30'}) · ${M0.qs.join(' + ')}`,
       `Avance: ${f1(Math.min(M0.el, M0.tot))} h de ${f1(M0.tot)} h${LS.ts ? ` · datos de las ${pad(new Date(LS.ts).getHours())}:${pad(new Date(LS.ts).getMinutes())}` : ''} · "normal" = promedio de los turnos del mismo cuadrante`,
-      `Cómo leerlo: el % del turno (acumulado) es el dato principal. Una hora entra en "últimas horas" y en el cierre estimado solo ${CFG.liveSettle || 20} min después de cerrar, con ${CFG.liveMinH || 0.5} h pagadas o más y sin valor atípico; el cierre usa el promedio ponderado por horas de las últimas 3 horas confiables. Los breaks (☕) son paros justificados: en esas horas solo cuenta la parte sin break, y el cierre ya descuenta los breaks que faltan. Un paro de ${CFG.stopMin || 30} min o más fuera de break se marca ⚠.`, ''];
+      `Cómo leerlo: el % del turno (acumulado) es el dato principal. Una hora entra en "últimas horas" y en el cierre estimado solo ${CFG.liveSettle || 20} min después de cerrar, con ${CFG.liveMinH || 0.5} h pagadas o más y sin valor atípico; el cierre usa el promedio ponderado por horas de las últimas 3 horas confiables. Los breaks (☕) son paros justificados: en esas horas solo cuenta la parte sin break, y el cierre ya descuenta los breaks que faltan. Un paro de ${CFG.stopMin || 30} min o más fuera de break se marca ⚠. Ritmo = JPH contra la meta JPH; densidad = puntos que la mezcla quita o suma. "No realista" = necesita más de 10 pts arriba de su normal (si la gente va en ritmo, en su lugar dice qué densidad necesita: depende de la carga). ⚡ = hora más de 50 pts arriba de su normal.`, ''];
     for (const M of MS) {
       if (!M.procs.length) continue;
       L.push(`## ${M.wh}`);
       const js = [...new Map(M.procs.flatMap(p => p.stops.filter(z => z.just)).map(z => [z.t, z])).values()];
       L.push(`Breaks programados: ${M.brs.map(b => b.lbl).join(', ') || 'ninguno'}${js.length ? ' · producción parada en break: ' + js.map(z => z.lbl + ' (' + z.min + ' min)').join(', ') : ''}`);
-      M.procs.forEach(p => L.push(`- ${p.pr.n}: ${p.cur.pct != null ? f1(p.cur.pct) + '% de la meta' : 'rate ' + f1(p.cur.r) + '/h'} · ${fInt(p.cur.v)} u en ${f1(p.cur.h)} h${p.base.pct != null ? ` · normal ${f1(p.base.pct)}%` : ''}${p.recent && p.recent.pct != null ? ` · últimas ${p.recent.n} h cerradas (${p.recent.lbl}) ${f1(p.recent.pct)}%` : ''}${p.wait.length ? ` · ${p.wait.map(x => x.w.lbl).join(', ')} aún cargando en FCLM` : ''}${p.odd.length ? ` · hora atípica sin usar: ${p.odd.map(x => x.w.lbl).join(', ')}` : ''}${p.paro.length ? ` · ⚠ paro sin break ${p.paro.map(z => z.lbl + ' (' + z.min + ' min)').join(', ')}` : ''}${(t => t ? ' · ☕ sin break: ' + t : '')(p.hrs.filter(x => x.brk && x.prod && x.ePct != null && p.cur.pct != null).map(x => x.w.lbl.split('–')[0] + ' ' + f1(x.ePct) + '%').join(', '))}${(c => c ? ` · cierre estimado ${f1(c.proj)}%${c.need <= 0 ? ' (meta asegurada)' : ` (necesita ${f1(c.need)}% en lo que resta)`}` : '')(liveClose(M, p))}`));
+      M.procs.forEach(p => L.push(`- ${p.pr.n}: ${p.cur.pct != null ? f1(p.cur.pct) + '% de la meta' : 'rate ' + f1(p.cur.r) + '/h'} · ${fInt(p.cur.v)} u en ${f1(p.cur.h)} h${p.base.pct != null ? ` · normal ${f1(p.base.pct)}%` : ''}${p.recent && p.recent.pct != null ? ` · últimas ${p.recent.n} h cerradas (${p.recent.lbl}) ${f1(p.recent.pct)}%` : ''}${p.wait.length ? ` · ${p.wait.map(x => x.w.lbl).join(', ')} aún cargando en FCLM` : ''}${p.odd.length ? ` · hora atípica sin usar: ${p.odd.map(x => x.w.lbl).join(', ')}` : ''}${p.paro.length ? ` · ⚠ paro sin break ${p.paro.map(z => z.lbl + ' (' + z.min + ' min)').join(', ')}` : ''}${(t => t ? ' · ☕ sin break: ' + t : '')(p.hrs.filter(x => x.brk && x.prod && x.ePct != null && p.cur.pct != null).map(x => x.w.lbl.split('–')[0] + ' ' + f1(x.ePct) + '%').join(', '))}${liveBriefX(M, p)}`));
       L.push('');
     }
     const LR = LP ? LP.rows.filter(r => nodes.includes(r.f.wh)) : [];
@@ -2910,10 +3519,11 @@
     return L;
   }
   const BRIEF_Q = { 'fct-trends': '¿Qué procesos y turnos debo priorizar y qué acciones concretas recomiendas?', 'fct-focus': '¿Qué explica la diferencia entre periodos y cuadrantes, y qué haría para corregirla?',
-    'fct-plan': '¿Qué flujos ponen en riesgo el plan de la semana y cómo los recupero?', 'fct-live': '¿Qué debo hacer en lo que queda del turno para cerrar en meta?' };
+    'fct-plan': '¿Qué flujos ponen en riesgo el plan de la semana y cómo los recupero?', 'fct-live': '¿Qué debo hacer en lo que queda del turno para cerrar en meta?',
+    'fct-pln': '¿Cómo presento esto a planeación y qué ajuste de plan o de meta propongo para cada proceso?' };
   function briefText(id) {
     let L = null;
-    try { L = id === 'fct-trends' ? briefTrends() : id === 'fct-focus' ? briefFocus() : id === 'fct-plan' ? briefPlan() : id === 'fct-live' ? briefLive() : null; } catch (e) { console.error('[FCT] resumen', e); }
+    try { L = id === 'fct-trends' ? briefTrends() : id === 'fct-focus' ? briefFocus() : id === 'fct-plan' ? briefPlan() : id === 'fct-live' ? briefLive() : id === 'fct-pln' ? briefPln() : null; } catch (e) { console.error('[FCT] resumen', e); }
     if (!L || !L.length) return null;
     return L.concat(['', 'Reglas: Day 07:00–19:00 · Night 19:00–05:30 (cuenta en el día en que inicia) · Front = inicia dom–mié · Back = mié–sáb (el miércoles cuenta en ambos). % to Plan = rate real ÷ meta.',
       `Pregunta para Quick: ${BRIEF_Q[id]}`, `(FCLM Tendencias v${VER} · ${new Date().toLocaleString('es-MX', { dateStyle: 'short', timeStyle: 'short', hourCycle: 'h23' })})`]).join('\n');
@@ -3121,6 +3731,10 @@
     setTimeout(tick, 8000); setInterval(tick, 30 * 60e3);
   }
   // exposición mínima para pruebas desde la consola
-  W.__FCT2__ = { VER, parsePPR, parseCSV, parseFRTotal, planFromPdfPages, planFromAoa, pdfPages, planCalc, planInsights, insightsFor, series, sync, runShiftJob, flowActual, loadPlanFile, FLOWS, NODES, insightsShift, quadStats, quadOf, shiftWin, planHistCalc, planHistInsights, planHistRows, rankingDH, insightsNodes, selList, aaAgg, aaWeekData, exportAAReport, openAAReport, weekShiftWins, aggSnaps, aggVal, explain3, summary3Series, planSummary3, mergePPR, pprShiftSplit, focusPeriod, focus3, focusDetail, focusJobs, rangeJobs, periodsInRange, frFromCSV, quadsOf, inQuad, FS, renderFocus, invalidate, curShift, liveShifts, hourWins, liveModel, live3, liveAlerts, livePlan, liveRefresh, checkLiveAlerts, renderLive, openLive, briefText, briefTrends, briefFocus, briefPlan, briefLive, copyBrief, openPresent, closePresent, switchView, LS, updFab, checkUpdate, installUpdate, hasUpdate, verCmp, UPD, liveClose, invalidate, planJobs, _ui: { renderTrends, renderPlan, renderPlanHist, ST, WPS } };
+  W.__FCT2__ = { VER, parsePPR, parseCSV, parseFRTotal, planFromPdfPages, planFromAoa, pdfPages, planCalc, planInsights, insightsFor, series, sync, runShiftJob, flowActual, loadPlanFile, FLOWS, NODES, insightsShift, quadStats, quadOf, shiftWin, planHistCalc, planHistInsights, planHistRows, rankingDH, insightsNodes, selList, aaAgg, aaWeekData, exportAAReport, openAAReport, weekShiftWins, aggSnaps, aggVal, explain3, summary3Series, planSummary3, mergePPR, pprShiftSplit, focusPeriod, focus3, focusDetail, focusJobs, rangeJobs, periodsInRange, frFromCSV, quadsOf, inQuad, FS, renderFocus, invalidate, curShift, liveShifts, hourWins, liveModel, live3, liveAlerts, livePlan, liveRefresh, checkLiveAlerts, renderLive, openLive, briefText, briefTrends, briefFocus, briefPlan, briefLive, copyBrief, openPresent, closePresent, switchView, LS, updFab, checkUpdate, installUpdate, hasUpdate, verCmp, UPD, liveClose, invalidate, planJobs, allSnaps,
+    diagM: (wh = 'TLC1') => { const r = Object.values(allSnaps()).filter(s => s.wh === wh && s.span === 'M').sort((a, b) => a.start < b.start ? -1 : 1)
+      .map(s => ({ mes: s.start, renglones: s.n, final: !!s.final, vacio: !!s.empty, version: s.sv || '<3.9', armadoConDias: !!s.derived, procesosConDato: Object.keys(s.p || {}).filter(k => hasProc(s, k)).join(', ') }));
+      console.table(r); return r; },
+    _ui: { renderTrends, renderPlan, renderPlanHist, ST, WPS } };
   if (document.body) boot(); else window.addEventListener('DOMContentLoaded', boot);
 })();
