@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FCLM Tendencias
 // @namespace    datonat.fclm.tendencias
-// @version      3.10
+// @version      3.12
 // @description  Tendencias mensual / semanal / diaria de productividad (TLC1 / QYY7) con lectura en lenguaje claro, turnos Día/Noche, Excel y Plan semanal (PDF/Excel) vs real con histórico entre semanas.
 // @author       datonat
 // @updateURL    https://raw.githubusercontent.com/datona44/Tamper-Monkis/main/FCLM_Tendencias.user.js
@@ -26,7 +26,13 @@
 // ==/UserScript==
 
 /* =====================================================================
- *  FCLM Tendencias v3.10
+ *  FCLM Tendencias v3.12
+ *  - v3.12: Enfoque: ⚖ Densidad del periodo (densidad real vs plan, % densidad, ritmo JPH vs meta, horas por densidad
+ *           y por ritmo, gráfica por turno/semana con % plan); columnas de densidad en la tabla; procesos UPH (RC Sort)
+ *           muestran unidades por job y UPH vs meta; vista Por turno | Por semana (dom–sáb) en tabla, gráfica y
+ *           Excel (hojas Semanas y Densidad)
+ *  - v3.11: botón 🔍 Buscar en Tendencias y en Enfoque: eliges Desde/Hasta (o Periodo A/B), pulsas Buscar (o Enter) y se
+ *           aplica el rango y se descarga solo lo que falte de ese rango; cambiar una fecha ya no repinta a medias
  *  - v3.10: "Vale ~X h" de cada acción ya no pasa de lo que el proceso pierde contra la meta (antes Support/PS/Lead
  *           mostraba todas las horas indirectas de más); aviso y tooltip "sin meta en FCLM" cuando hay volumen y horas
  *           pero FCLM no tiene meta; el archivo pasa a FCLM_Tendencias.user.js y ⬆ Actualizar abre el .user.js directo
@@ -91,7 +97,7 @@
   if (window.__FCT2_LOADED__) return;
   window.__FCT2_LOADED__ = true;
 
-  const VER = '3.10';
+  const VER = '3.12';
   const TAB = Math.random().toString(36).slice(2);
   const W = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
   // Chart.js envuelto para guardar la configuración de cada gráfica (la usa el modo presentación)
@@ -1259,6 +1265,15 @@
     ST.sel.forEach((k, ki) => nodes.forEach((wh, wi) => { const pr = procOf(wh, k); if (pr) out.push({ wh, k, pr, id: wh + '|' + k, ki, wi }); }));
     return out;
   }
+  // v3.11: descarga solo lo que falta del rango visible (sin forzar recarga)
+  function fetchMissing(sel, mode) {
+    const spans = mode === 'ALL' ? [ST.span] : mode === 'DN' ? ['TD', 'TN'] : ['T' + mode], nodes = [...new Set(sel.map(s => s.wh))];
+    const jobs = rangeJobs(nodes, spans, ST.from, ST.to, { need: [...new Set(sel.map(s => s.k))] });
+    if (!jobs.length) return toast('Listo: ya tenías todos los datos de ese rango.');
+    if (jobs.length > 400 && !confirm(`Se van a descargar ${jobs.length} reportes. ¿Continuar?`)) return;
+    toast(`Descargando ${jobs.length} periodo(s) que faltaban…`);
+    sync({ jobs });
+  }
   function refreshView(sel, mode, o) {
     o = o || {};
     const spans = mode === 'ALL' ? [ST.span] : mode === 'DN' ? ['TD', 'TN'] : ['T' + mode], nodes = [...new Set(sel.map(s => s.wh))];
@@ -1426,6 +1441,7 @@
         <span class="fct-lb">Métrica</span><select id="fct-met">${trendMetrics().map(k => `<option value="${k}" ${k === ST.metric ? 'selected' : ''}>${METRICS[k].n}</option>`).join('')}</select>
         <span class="fct-lb">Desde</span><input type="date" id="fct-from" value="${ST.from}">
         <span class="fct-lb">Hasta</span><input type="date" id="fct-to" value="${ST.to}">
+        <button class="fct-btn pri" id="fct-go" title="Aplica las fechas y descarga lo que falte de ese rango (también con Enter)">🔍 Buscar</button>
         <label class="fct-chk"><input type="checkbox" id="fct-trend" ${ST.trend ? 'checked' : ''}> Línea de tendencia</label>
       </div>
       <div class="fct-chips">${chips}</div>
@@ -1438,8 +1454,20 @@
       saveUI(); renderTrends();
     }));
     body.querySelector('#fct-met').onchange = e => { ST.metric = e.target.value; saveUI(); renderTrends(); };
-    body.querySelector('#fct-from').onchange = e => { ST.from = e.target.value; renderTrends(); };
-    body.querySelector('#fct-to').onchange = e => { ST.to = e.target.value; renderTrends(); };
+    // v3.11: las fechas se aplican con 🔍 Buscar (o Enter), no al cambiar cada una
+    const inF = body.querySelector('#fct-from'), inT = body.querySelector('#fct-to'), go = body.querySelector('#fct-go');
+    const markT = () => go.classList.toggle('pulse', inF.value !== ST.from || inT.value !== ST.to);
+    inF.onchange = markT; inT.onchange = markT; inF.oninput = markT; inT.oninput = markT;
+    const runT = () => {
+      let f = inF.value, t = inT.value;
+      if (!f || !t) return toast('Elige la fecha Desde y Hasta.');
+      if (f > t) [f, t] = [t, f];
+      ST.from = f; ST.to = t; saveUI(); renderTrends();
+      if (SYNC.running) return toast('Ya hay una descarga en curso; al terminar, pulsa 🔍 Buscar otra vez si falta algo.');
+      fetchMissing(sel, mode);
+    };
+    go.onclick = runT;
+    [inF, inT].forEach(x => x.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); runT(); } });
     body.querySelector('#fct-trend').onchange = e => { ST.trend = e.target.checked; saveUI(); renderTrends(); };
     body.querySelectorAll('.fct-chip[data-id]').forEach(b => b.onclick = () => {
       const id = b.dataset.id; const i = ST.sel.indexOf(id);
@@ -2571,7 +2599,7 @@
     return { wh: CFG.nodes[0], k: 'sort', m: 'pct', q: 'ALL', days: [0, 1, 2, 3, 4, 5, 6], A: { from: iso(a0), to: iso(addDays(a0, 6)) }, useB: false, B: { from: iso(addDays(a0, -7)), to: iso(addDays(a0, -1)) }, insOpen: false };
   }
   const FS = Object.assign(defFocus(), GS.get('focus', {}));
-  const saveFS = () => GS.set('focus', { wh: FS.wh, k: FS.k, m: FS.m, q: FS.q, days: FS.days, A: FS.A, useB: FS.useB, B: FS.B, insOpen: FS.insOpen });
+  const saveFS = () => GS.set('focus', { wh: FS.wh, k: FS.k, m: FS.m, q: FS.q, days: FS.days, A: FS.A, useB: FS.useB, B: FS.B, insOpen: FS.insOpen, view: FS.view });
   function fixFS() {
     if (!NODES[FS.wh]) FS.wh = CFG.nodes[0];
     if (!procOf(FS.wh, FS.k)) FS.k = NODES[FS.wh].def[1] || NODES[FS.wh].procs[0].k;
@@ -2691,6 +2719,31 @@
     if (PB && PB.agg.n) out.push({ lvl: 'info', t: `Volumen por turno: A ${fInt(PA.agg.v / PA.agg.n)} vs B ${fInt(PB.agg.v / PB.agg.n)} (${sgp(pcg(PA.agg.v / PA.agg.n, PB.agg.v / PB.agg.n), 1)}). Horas por turno: A ${f1(PA.agg.h / PA.agg.n)} vs B ${f1(PB.agg.h / PB.agg.n)}.` });
     return out;
   }
+  // v3.12: semanas (dom–sáb) armadas con los turnos cerrados de un periodo
+  function focusWeeks(P, tag) {
+    const { wh, k, m } = FS, G = new Map(), now = today0();
+    for (const x of P.rows) { const w = iso(weekStart(parseISO(x.date))); if (!G.has(w)) G.set(w, []); G.get(w).push(x); }
+    return [...G.entries()].sort((a, b) => a[0] < b[0] ? -1 : 1).map(([w, xs]) => {
+      const a = aggSnaps(xs.map(x => x.s), k), we = addDays(parseISO(w), 6);
+      return { p: tag, date: w, sh: 'W', wk: true, a, aD: aggSnaps(xs.filter(x => x.a.nf).map(x => x.s), k), val: aggVal(a, m, wh, k), rx: rdx(a, wh, k),
+        qs: [...new Set(xs.flatMap(x => x.qs))], nT: xs.length, partial: we >= now || iso(we) > P.r.to || w < P.r.from };
+    });
+  }
+  const fRowLbl = x => x.wk ? pLabel('W', x.date) + (x.partial ? ' (parcial)' : '') : dLbl(x.date, x.sh);
+  // v3.12: densidad. JPH: real = rate ÷ JPH; plan = meta de rate ÷ meta JPH (misma base que ⚖ ritmo vs densidad).
+  //        UPH (RC Sort): unidades por job del Function Rollup, sin densidad plan (la meta ya es por unidad).
+  //        Se calcula solo con turnos que traen Function Rollup, para no mezclar volumen sin jobs.
+  function denOf(a, wh, k) {
+    const f = frOf(wh, k); if (!f || !a || !a.nf || !a.fh || !a.fj) return null;
+    if (f.kind === 'JPH') {
+      const rx = rdx(a, wh, k), jph = a.fj / a.fh, real = a.h ? (a.v / a.h) / jph : null;
+      if (!rx) return { kind: 'JPH', real, plan: null, pct: null, jph, jphPct: f.plan ? jph / f.plan * 100 : null, hDen: null, hRit: null, rx: null, n: a.nf };
+      return { kind: 'JPH', real, plan: real != null && rx.dens ? real * 100 / rx.dens : null, pct: rx.dens, jph, jphPct: rx.pace, hDen: -rx.mixH, hRit: -rx.paceH, rx, n: a.nf };
+    }
+    const jph = a.fu / a.fh;
+    return { kind: 'UPH', real: a.fu / a.fj, plan: null, pct: null, jph, jphPct: f.plan ? jph / f.plan * 100 : null, hDen: null, hRit: null, rx: null, n: a.nf };
+  }
+  const denAgg = (P, wh, k) => P ? denOf(aggSnaps(P.rows.filter(x => x.a.nf).map(x => x.s), k), wh, k) : null;
   function focusJobs(force) {
     const rs = [FS.A].concat(FS.useB ? [FS.B] : []), fk = frOf(FS.wh, FS.k) ? [FS.k] : [], seen = new Set(), out = [];
     for (const r of rs) for (const j of rangeJobs([FS.wh], ['TD', 'TN'], r.from, r.to, { force, frKeys: fk })) { const key = j.span + j.start; if (!seen.has(key)) { seen.add(key); out.push(j); } }
@@ -2731,19 +2784,34 @@
     body.innerHTML = `<div class="fct-prog" id="fct-fprog" style="${SYNC.running ? '' : 'display:none'}"><div style="width:${SYNC.total ? Math.round(SYNC.done / SYNC.total * 100) : 0}%"></div></div>
       <div class="fct-bar"><span class="fct-lb">Nodo</span>${seg('wh', CFG.nodes.map(n => [n, n]), wh)}
         <span class="fct-lb">Proceso</span><select id="ff-k">${NODES[wh].procs.map(p => `<option value="${p.k}" ${p.k === k ? 'selected' : ''}>${esc(p.n)}</option>`).join('')}</select>
-        <span class="fct-lb">Métrica</span><select id="ff-m">${mets.map(x => `<option value="${x}" ${x === m ? 'selected' : ''}>${METRICS[x].n}</option>`).join('')}</select></div>
+        <span class="fct-lb">Métrica</span><select id="ff-m">${mets.map(x => `<option value="${x}" ${x === m ? 'selected' : ''}>${METRICS[x].n}</option>`).join('')}</select>
+        <span class="fct-lb">Vista</span>${seg('view', [['T', 'Por turno'], ['W', 'Por semana']], FS.view === 'W' ? 'W' : 'T')}</div>
       <div class="fct-bar"><span class="fct-lb">Cuadrante</span>${seg('q', [['ALL', 'Todos']].concat(QUADS.map(q => [q, q])), FS.q)}
         <span class="fct-lb">Día en que inicia el turno</span>${DAYN.map((d, i) => `<span class="fct-chip${FS.days.includes(i) ? ' on' : ''}" data-day="${i}">${d}</span>`).join('')}</div>
       <div class="fct-note">Front Day: dom 07:00 → mié 19:00 · Back Day: mié 07:00 → sáb 19:00 · Front Night: dom 19:00 → jue 05:30 · Back Night: mié 19:00 → dom 05:30. <b>El miércoles cuenta en Front y en Back.</b></div>
       <div class="fct-bar"><span class="fct-lb" style="color:#0a84ff">Periodo A</span><input type="date" data-d="A.from" value="${FS.A.from}"><input type="date" data-d="A.to" value="${FS.A.to}">${wkSel('A')}
         <label class="fct-chk"><input type="checkbox" id="ff-b" ${FS.useB ? 'checked' : ''}> Comparar con periodo B</label>
-        ${FS.useB ? `<span class="fct-lb" style="color:#ff9f0a">Periodo B</span><input type="date" data-d="B.from" value="${FS.B.from}"><input type="date" data-d="B.to" value="${FS.B.to}">${wkSel('B')}<button class="fct-btn" id="ff-prev" title="B = el periodo anterior con la misma duración que A">B = periodo anterior</button>` : ''}</div>
+        ${FS.useB ? `<span class="fct-lb" style="color:#ff9f0a">Periodo B</span><input type="date" data-d="B.from" value="${FS.B.from}"><input type="date" data-d="B.to" value="${FS.B.to}">${wkSel('B')}<button class="fct-btn" id="ff-prev" title="B = el periodo anterior con la misma duración que A">B = periodo anterior</button>` : ''}
+        <button class="fct-btn pri" id="ff-go" title="Aplica los periodos y descarga los turnos que falten (también con Enter)">🔍 Buscar</button></div>
       <div id="ff-main" class="fct-main"></div>`;
-    body.querySelectorAll('.fct-seg').forEach(sg => sg.querySelectorAll('button').forEach(b => b.onclick = () => { if (sg.dataset.g === 'wh') { FS.wh = b.dataset.v; FS.k = NODES[FS.wh].def[1]; } else FS.q = b.dataset.v; saveFS(); renderFocus(); }));
+    body.querySelectorAll('.fct-seg').forEach(sg => sg.querySelectorAll('button').forEach(b => b.onclick = () => { if (sg.dataset.g === 'wh') { FS.wh = b.dataset.v; FS.k = NODES[FS.wh].def[1]; } else if (sg.dataset.g === 'view') FS.view = b.dataset.v; else FS.q = b.dataset.v; saveFS(); renderFocus(); }));
     body.querySelector('#ff-k').onchange = e => { FS.k = e.target.value; saveFS(); renderFocus(); };
     body.querySelector('#ff-m').onchange = e => { FS.m = e.target.value; saveFS(); renderFocus(); };
     body.querySelectorAll('[data-day]').forEach(c => c.onclick = () => { const d = +c.dataset.day, i = FS.days.indexOf(d); if (i >= 0) { if (FS.days.length > 1) FS.days.splice(i, 1); } else FS.days.push(d); saveFS(); renderFocus(); });
-    body.querySelectorAll('[data-d]').forEach(i => i.onchange = () => { const [p, f] = i.dataset.d.split('.'); if (i.value) FS[p][f] = i.value; saveFS(); renderFocus(); });
+    // v3.11: los periodos se aplican con 🔍 Buscar (o Enter), no al cambiar cada fecha
+    const ffGo = body.querySelector('#ff-go'), dIns = [...body.querySelectorAll('[data-d]')];
+    const markF = () => ffGo.classList.toggle('pulse', dIns.some(i => { const [p, f] = i.dataset.d.split('.'); return i.value && i.value !== FS[p][f]; }));
+    dIns.forEach(i => { i.onchange = markF; i.oninput = markF; i.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); ffGo.click(); } }; });
+    ffGo.onclick = () => {
+      dIns.forEach(i => { const [p, f] = i.dataset.d.split('.'); if (i.value) FS[p][f] = i.value; });
+      ['A', 'B'].forEach(p => { const r = FS[p]; if (r && r.from && r.to && r.from > r.to) [r.from, r.to] = [r.to, r.from]; });
+      saveFS(); renderFocus();
+      if (SYNC.running) return toast('Ya hay una descarga en curso; al terminar, pulsa 🔍 Buscar otra vez si falta algo.');
+      const jobs = focusJobs(false);
+      if (!jobs.length) return toast('Listo: ya tenías todos los turnos de esos periodos.');
+      if (jobs.length > 400 && !confirm(`Se van a descargar ${jobs.length} reportes por turno. ¿Continuar?`)) return;
+      toast(`Descargando ${jobs.length} turno(s) que faltaban…`); sync({ jobs });
+    };
     body.querySelectorAll('[data-wk]').forEach(s => s.onchange = () => { if (!s.value) return; const r = FS[s.dataset.wk]; r.from = s.value; r.to = iso(addDays(parseISO(s.value), 6)); saveFS(); renderFocus(); });
     body.querySelector('#ff-b').onchange = e => { FS.useB = e.target.checked; saveFS(); renderFocus(); };
     const bp = body.querySelector('#ff-prev'); if (bp) bp.onclick = () => { const n = Math.round((parseISO(FS.A.to) - parseISO(FS.A.from)) / 864e5) + 1; FS.B = { from: iso(addDays(parseISO(FS.A.from), -n)), to: iso(addDays(parseISO(FS.A.from), -1)) }; saveFS(); renderFocus(); };
@@ -2769,14 +2837,55 @@
     const byTNote = byT ? `<div class="fct-note">A tiene ${PA.agg.n} turnos y B ${PB.agg.n}: el cambio se compara <b>por turno</b>, porque el total depende de cuántos turnos tiene cada periodo.</div>` : '';
     const L3 = focus3(PA, PB);
     const det = focusDetail(PA, PB), nBad = det.filter(t => t.lvl === 'bad').length + (L3 ? L3.filter(t => t.lvl === 'bad').length : 0);
-    const hasRx = !!(frOf(wh, k) && frOf(wh, k).kind === 'JPH');
-    const rows = [].concat(PA.rows.concat(PA.live).map(x => Object.assign({ p: 'A' }, x)), PB ? PB.rows.concat(PB.live).map(x => Object.assign({ p: 'B' }, x)) : []).sort((a, b) => a.p === b.p ? (a.date + a.sh < b.date + b.sh ? -1 : 1) : (a.p < b.p ? -1 : 1));
-    const tbl = `<div class="fct-tw"><table class="fct-tbl"><thead><tr><th>Turno</th><th>Per.</th><th>Cuadrante</th><th>Volumen</th><th>Horas</th><th>Rate</th><th>% plan</th><th>Δ horas</th>${hasRx ? '<th>Ritmo</th><th>Densidad</th><th>Lectura</th>' : ''}<th>${esc(M.n)}</th></tr></thead><tbody>${rows.slice(0, 160).map(x => `<tr style="${x.cur ? 'opacity:.6' : ''}"><td class="fct-tn">${dLbl(x.date, x.sh)}${x.cur ? ' <i title="En curso: no cuenta en totales ni comparaciones">(en curso)</i>' : ''}</td><td style="color:${x.p === 'A' ? '#0a84ff' : '#ff9f0a'}">${x.p}</td><td>${x.qs.join(' + ')}</td><td>${fInt(x.a.v)}</td><td>${f1(x.a.h)}</td><td>${f1(x.a.r)}</td><td style="color:${semColor(x.a.pct)}">${x.a.pct == null ? '—' : f1(x.a.pct) + '%'}</td><td>${x.a.dhv == null ? '—' : fSign(x.a.dhv)}</td>${hasRx ? (x.rx ? `<td style="color:${semColor(x.rx.pace)}">${f1(x.rx.pace)}%</td><td>${fSign(x.rx.densPts)} pts</td><td>${RDX_L[rdxCls(x.rx)]}</td>` : '<td>—</td><td>—</td><td>—</td>') : ''}<td><b>${x.val == null ? '—' : M.f(x.val) + sfx}</b></td></tr>`).join('')}</tbody></table></div>${rows.length > 160 ? `<div class="fct-note">Se muestran 160 de ${rows.length} turnos; el Excel trae todos.</div>` : ''}`;
+    // v3.12: vista por turno o por semana + densidad
+    const wk = FS.view === 'W', fK = frOf(wh, k), isJ = !!(fK && fK.kind === 'JPH');
+    const tagR = (P, p) => P.rows.map(x => Object.assign({ p, aD: x.a }, x));
+    const VA = wk ? focusWeeks(PA, 'A') : tagR(PA, 'A'), VB = PB ? (wk ? focusWeeks(PB, 'B') : tagR(PB, 'B')) : [];
+    const liveR = wk ? [] : [].concat(PA.live.map(x => Object.assign({ p: 'A', aD: x.a }, x)), PB ? PB.live.map(x => Object.assign({ p: 'B', aD: x.a }, x)) : []);
+    const rows = VA.concat(VB, liveR).sort((a, b) => a.p === b.p ? (a.date + a.sh < b.date + b.sh ? -1 : 1) : (a.p < b.p ? -1 : 1));
+    const hC = v => v == null ? '#aeaeb2' : v >= 0 ? LV.good : LV.bad;
+    const denCols = !fK ? '' : isJ ? '<th>Jobs</th><th>Dens. real</th><th>Dens. plan</th><th>% dens.</th><th>JPH</th><th>Ritmo</th><th>h dens.</th><th>h ritmo</th><th>Lectura</th>' : '<th>Jobs</th><th>Unid./job</th><th>UPH</th><th>UPH vs meta</th>';
+    const denTd = x => {
+      if (!fK) return ''; const d = denOf(x.aD, wh, k);
+      if (!d) return '<td>—</td>'.repeat(isJ ? 9 : 4);
+      const jobs = `<td>${fInt(x.aD.fj)}${x.wk && x.aD.nf < x.nT ? ` <i title="${x.aD.nf} de ${x.nT} turnos con Function Rollup">(${x.aD.nf}/${x.nT})</i>` : ''}</td>`;
+      if (!isJ) return `${jobs}<td>${f2(d.real)}</td><td>${f1(d.jph)}</td><td style="color:${semColor(d.jphPct)}">${d.jphPct == null ? '—' : f1(d.jphPct) + '%'}</td>`;
+      return `${jobs}<td>${f2(d.real)}</td><td>${d.plan == null ? '—' : f2(d.plan)}</td><td style="color:${semColor(d.pct)}">${d.pct == null ? '—' : f1(d.pct) + '%'}</td><td>${f1(d.jph)}</td><td style="color:${semColor(d.jphPct)}">${d.jphPct == null ? '—' : f1(d.jphPct) + '%'}</td>`
+        + `<td style="color:${hC(d.hDen)}">${d.hDen == null ? '—' : fSign(d.hDen)}</td><td style="color:${hC(d.hRit)}">${d.hRit == null ? '—' : fSign(d.hRit)}</td><td>${d.rx ? RDX_L[rdxCls(d.rx)] : '—'}</td>`;
+    };
+    const tbl = `<div class="fct-tw"><table class="fct-tbl"><thead><tr><th>${wk ? 'Semana' : 'Turno'}</th><th>Per.</th><th>Cuadrante</th>${wk ? '<th>Turnos</th>' : ''}<th>Volumen</th><th>Horas</th><th>Rate</th><th>% plan</th><th>Δ horas</th>${denCols}<th>${esc(M.n)}</th></tr></thead><tbody>${rows.slice(0, 160).map(x => `<tr style="${x.cur ? 'opacity:.6' : ''}"><td class="fct-tn">${fRowLbl(x)}${x.cur ? ' <i title="En curso: no cuenta en totales ni comparaciones">(en curso)</i>' : ''}</td><td style="color:${x.p === 'A' ? '#0a84ff' : '#ff9f0a'}">${x.p}</td><td>${x.qs.join(' + ')}</td>${wk ? `<td>${x.nT}</td>` : ''}<td>${fInt(x.a.v)}</td><td>${f1(x.a.h)}</td><td>${f1(x.a.r)}</td><td style="color:${semColor(x.a.pct)}">${x.a.pct == null ? '—' : f1(x.a.pct) + '%'}</td><td>${x.a.dhv == null ? '—' : fSign(x.a.dhv)}</td>${denTd(x)}<td><b>${x.val == null ? '—' : M.f(x.val) + sfx}</b></td></tr>`).join('')}</tbody></table></div>${rows.length > 160 ? `<div class="fct-note">Se muestran 160 de ${rows.length} renglones; el Excel trae todos.</div>` : ''}${wk ? '<div class="fct-note">Semanas de domingo a sábado con los turnos cerrados que pasan tus filtros (cuadrante y días). <i>(parcial)</i> = la semana está en curso o el periodo la corta. Rate, % plan y densidad se recalculan con los totales de la semana, no se promedian.</div>' : ''}`;
+    // ⚖ densidad del periodo A (y B si se compara)
+    const DA = denAgg(PA, wh, k), DB = denAgg(PB, wh, k), noFr = PA.rows.filter(x => !x.a.nf).length;
+    const dk = (t, v, sub, col) => `<div class="fct-kpi" style="border-left-color:${col || '#bf5af2'}"><div class="fct-kn">${t}</div><div class="fct-kv" style="color:${col || '#f5f5f7'}">${v}</div><div class="fct-ks">${sub || ''}</div></div>`;
+    const bTxt = (a, b, f, u) => b && a != null && b != null ? ` · B ${f(b)}${u} (${fSign(a - b, f)}${u === '%' ? ' pts' : u})` : '';
+    let denHtml = '';
+    if (!fK) denHtml = `<div class="fct-card" style="margin-top:8px"><div class="fct-sec">⚖ Densidad · ${esc(pr.n)}</div><div class="fct-note">Este proceso no tiene reporte Function Rollup configurado, así que FCLM no da los jobs por turno para separar densidad y ritmo. La densidad se ve en TO Palletize y TO RWC (TLC1), TO Pick y TO Palletize (QYY7); en RC Sort se ven unidades por job y UPH.</div></div>`;
+    else if (!DA) denHtml = `<div class="fct-card" style="margin-top:8px"><div class="fct-sec">⚖ Densidad · ${esc(pr.n)}</div><div class="fct-note" style="color:${LV.warn}">No hay datos de Function Rollup en el periodo A. Solo se descargan para los últimos ${CFG.shiftFrDays} días (⚙ Ajustes): elige un periodo más reciente y pulsa 🔍 Buscar.</div></div>`;
+    else {
+      const per = wk ? 'por semana' : 'por turno';
+      const kk = isJ
+        ? dk('Densidad real', f2(DA.real) + ' u/job', `${DA.n} turnos con FR${bTxt(DA.real, DB && DB.real, f2, '')}`)
+          + dk('Densidad plan', DA.plan == null ? '—' : f2(DA.plan) + ' u/job', `meta de rate ÷ meta JPH (${fK.plan})`)
+          + dk('% densidad', DA.pct == null ? '—' : f1(DA.pct) + '%', (DA.pct == null ? '' : DA.pct < 95 ? 'la carga le quita al % plan' : DA.pct > 105 ? 'la carga ayuda al % plan' : 'la carga va en plan') + bTxt(DA.pct, DB && DB.pct, f1, '%'), semColor(DA.pct))
+          + dk('Ritmo (JPH vs meta)', DA.jphPct == null ? '—' : f1(DA.jphPct) + '%', `JPH ${f1(DA.jph)} vs meta ${fK.plan}${bTxt(DA.jphPct, DB && DB.jphPct, f1, '%')}`, semColor(DA.jphPct))
+          + dk('Horas por densidad', DA.hDen == null ? '—' : fSign(DA.hDen) + ' h', 'por la carga, no es de piso', hC(DA.hDen))
+          + dk('Horas por ritmo', DA.hRit == null ? '—' : fSign(DA.hRit) + ' h', 'lo que sí es de piso', hC(DA.hRit))
+        : dk('Unidades por job', f2(DA.real), `${DA.n} turnos con FR${bTxt(DA.real, DB && DB.real, f2, '')}`)
+          + dk('UPH', f1(DA.jph), `meta ${fK.plan}${bTxt(DA.jph, DB && DB.jph, f1, '')}`)
+          + dk('UPH vs meta', DA.jphPct == null ? '—' : f1(DA.jphPct) + '%', bTxt(DA.jphPct, DB && DB.jphPct, f1, '%').replace(/^ · /, ''), semColor(DA.jphPct));
+      const lect = isJ
+        ? (DA.rx ? `En corto: ${RDX_L[rdxCls(DA.rx)]}. ${rdxTxt(DA.rx, DA.n, 'por turno')}.${DB && DB.rx ? ` B: ritmo ${f1(DB.rx.pace)}%, densidad ${f1(DB.rx.dens)}% (${RDX_L[rdxCls(DB.rx)]}).` : ''}` : 'Falta el % plan de FCLM en esos turnos para separar ritmo y densidad.')
+        : `${esc(pr.n)} se mide en UPH: la meta ya es por unidad, así que no hay densidad plan. Las unidades por job van como contexto: si bajan, se procesan más jobs para el mismo volumen.`;
+      denHtml = `<div class="fct-card" style="margin-top:8px"><div class="fct-sec">⚖ Densidad ${per} · ${esc(pr.n)} · periodo A${FS.q !== 'ALL' ? ' · ' + FS.q : ''}</div>
+        <div class="fct-kpis">${kk}</div><div class="fct-note">${lect}</div><div class="fct-cv"><canvas id="ff-c3"></canvas></div>
+        ${noFr ? `<div class="fct-note" style="color:${LV.warn}">${noFr} de ${PA.rows.length} turnos sin Function Rollup (solo se descarga para los últimos ${CFG.shiftFrDays} días): no entran en la densidad.</div>` : ''}</div>`;
+    }
     main.innerHTML = `<div class="fct-kpis">${kpis}</div>${ovNote}${byTNote}
-      <div class="fct-grid2"><div class="fct-card"><div class="fct-sec">${esc(M.n)} por turno · ${esc(pr.n)}${FS.q !== 'ALL' ? ' · ' + FS.q : ''}</div><div class="fct-cv"><canvas id="ff-c2"></canvas></div></div>
+      <div class="fct-grid2"><div class="fct-card"><div class="fct-sec">${esc(M.n)} ${wk ? 'por semana' : 'por turno'} · ${esc(pr.n)}${FS.q !== 'ALL' ? ' · ' + FS.q : ''}</div><div class="fct-cv"><canvas id="ff-c2"></canvas></div></div>
         <div class="fct-card"><div class="fct-sec">${esc(M.n)} por cuadrante${byT ? ' (por turno)' : ''}</div><div class="fct-cv"><canvas id="ff-c1"></canvas></div></div></div>
       ${L3 ? `<div class="fct-s3g">${sum3Html('🎯 En corto · ' + wh + ' · ' + pr.n, '#0a84ff', L3)}</div>` : ''}
-      <div class="fct-sec" style="margin-top:2px">Turnos (${rows.length})</div>${tbl}
+      ${denHtml}
+      <div class="fct-sec" style="margin-top:8px">${wk ? 'Semanas' : 'Turnos'} (${rows.length})</div>${tbl}
       ${insButton('ff-insbox', !!FS.insOpen, nBad)}
       <div id="ff-insbox" class="fct-ins" style="${FS.insOpen ? '' : 'display:none'}"><div class="fct-insmeta"><b>${esc(M.n)}:</b> ${esc(M.d)}</div>${insItems(det)}</div>`;
     wireIns(main, 'ff-insbox', () => !!FS.insOpen, o => { FS.insOpen = o; saveFS(); });
@@ -2785,18 +2894,32 @@
     const grid = { color: 'rgba(255,255,255,.06)' }, legend = { position: 'bottom', labels: { boxWidth: 10, font: { size: 10.5 } } };
     // los turnos de A y B se alinean por posición dentro del periodo (día + turno); si falta uno, queda hueco
     const slot = (x, r) => Math.round((parseISO(x.date) - parseISO(r.from)) / 864e5) * 2 + (x.sh === 'N' ? 1 : 0);
-    const seq = !!(PB && PB.ex);   // B sin los días de A: se alinean por orden (1.º con 1.º), no por posición en el calendario
-    const mA = new Map(PA.rows.map((x, i) => [seq ? i : slot(x, FS.A), x])), mB = PB ? new Map(PB.rows.map((x, i) => [seq ? i : slot(x, FS.B), x])) : new Map();
+    const seq = !!(PB && PB.ex) || wk;   // B sin los días de A: se alinean por orden (1.º con 1.º), no por posición en el calendario
+    const mA = new Map(VA.map((x, i) => [seq ? i : slot(x, FS.A), x])), mB = PB ? new Map(VB.map((x, i) => [seq ? i : slot(x, FS.B), x])) : new Map();
     const slots = [...new Set([...mA.keys(), ...mB.keys()])].sort((p, q) => p - q);
     const ds = [{ label: 'A', data: slots.map(s => mA.has(s) ? mA.get(s).val : null), borderColor: '#0a84ff', backgroundColor: '#0a84ff', tension: .25, spanGaps: true, pointRadius: 3, borderWidth: 2 }];
     if (PB) ds.push({ label: 'B', data: slots.map(s => mB.has(s) ? mB.get(s).val : null), borderColor: '#ff9f0a', backgroundColor: '#ff9f0a', tension: .25, spanGaps: true, pointRadius: 3, borderWidth: 2, borderDash: [6, 4] });
     if (isP) ds.push({ label: 'Meta 100%', data: slots.map(() => 100), borderColor: 'rgba(255,255,255,.35)', borderDash: [4, 4], borderWidth: 1, pointRadius: 0 });
-    FCH.push(new C(body.querySelector('#ff-c2'), { type: 'line', data: { labels: slots.map(s => { const xa = mA.get(s), la = xa ? dLbl(xa.date, xa.sh) : seq ? '' : dLbl(iso(addDays(parseISO(FS.A.from), Math.floor(s / 2))), s % 2 ? 'N' : 'D'); if (!PB) return la; const xb = mB.get(s); return [la, xb ? 'B: ' + dLbl(xb.date, xb.sh) : '']; }), datasets: ds },
-      options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false }, plugins: { legend, tooltip: { callbacks: { title: it => { const s = slots[it[0].dataIndex], xa = mA.get(s), xb = mB.get(s); return 'A: ' + (xa ? dLbl(xa.date, xa.sh) : '—') + (PB ? ' · B: ' + (xb ? dLbl(xb.date, xb.sh) : '—') : ''); }, label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw) + sfx) } } }, scales: { x: { grid, ticks: { maxRotation: 70, autoSkip: true } }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
+    FCH.push(new C(body.querySelector('#ff-c2'), { type: 'line', data: { labels: slots.map(s => { const xa = mA.get(s), la = xa ? fRowLbl(xa) : seq ? '' : dLbl(iso(addDays(parseISO(FS.A.from), Math.floor(s / 2))), s % 2 ? 'N' : 'D'); if (!PB) return la; const xb = mB.get(s); return [la, xb ? 'B: ' + fRowLbl(xb) : '']; }), datasets: ds },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false }, plugins: { legend, tooltip: { callbacks: { title: it => { const s = slots[it[0].dataIndex], xa = mA.get(s), xb = mB.get(s); return 'A: ' + (xa ? fRowLbl(xa) : '—') + (PB ? ' · B: ' + (xb ? fRowLbl(xb) : '—') : ''); }, label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw) + sfx) } } }, scales: { x: { grid, ticks: { maxRotation: 70, autoSkip: true } }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
     const qv2 = z => z.val != null && byT && z.agg.n ? z.val / z.agg.n : z.val;
     const qd = [{ label: 'A' + (byT ? ' (por turno)' : ''), data: PA.quads.map(qv2), backgroundColor: 'rgba(10,132,255,.75)', borderRadius: 3 }];
     if (PB) qd.push({ label: bl + (byT ? ' (por turno)' : ''), data: PB.quads.map(qv2), backgroundColor: 'rgba(255,159,10,.75)', borderRadius: 3 });
     FCH.push(new C(body.querySelector('#ff-c1'), { type: 'bar', data: { labels: QUADS, datasets: qd }, options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend, tooltip: { callbacks: { label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : M.f(c.raw) + sfx) } } }, scales: { x: { grid }, y: { grid, ticks: { callback: v => M.f(v) } } } } }));
+    // v3.12: gráfica de densidad (barras) contra plan/promedio, con % plan y ritmo en el eje derecho
+    const c3 = body.querySelector('#ff-c3');
+    if (c3 && DA) {
+      const DR = VA.map(x => ({ x, d: denOf(x.aD, wh, k) }));
+      const dsD = [{ type: 'bar', label: isJ ? 'Densidad real (u/job)' : 'Unidades por job', data: DR.map(z => z.d ? z.d.real : null), backgroundColor: 'rgba(191,90,242,.6)', borderRadius: 3, yAxisID: 'y', order: 3 }];
+      if (isJ) dsD.push({ type: 'line', label: 'Densidad plan', data: DR.map(z => z.d ? z.d.plan : null), borderColor: 'rgba(255,255,255,.75)', borderDash: [5, 4], borderWidth: 1.5, pointRadius: 2, spanGaps: true, yAxisID: 'y', order: 2 });
+      else dsD.push({ type: 'line', label: 'Promedio del periodo', data: DR.map(() => DA.real), borderColor: 'rgba(255,255,255,.5)', borderDash: [5, 4], borderWidth: 1, pointRadius: 0, yAxisID: 'y', order: 2 });
+      dsD.push({ type: 'line', label: '% plan', data: DR.map(z => z.x.a.pct), borderColor: '#30d158', backgroundColor: '#30d158', borderWidth: 2, pointRadius: 3, tension: .25, spanGaps: true, yAxisID: 'y1', order: 1 });
+      dsD.push({ type: 'line', label: isJ ? 'Ritmo (JPH vs meta)' : 'UPH vs meta', data: DR.map(z => z.d ? z.d.jphPct : null), borderColor: '#0a84ff', backgroundColor: '#0a84ff', borderWidth: 1.5, pointRadius: 2, tension: .25, spanGaps: true, yAxisID: 'y1', order: 1 });
+      FCH.push(new C(c3, { type: 'bar', data: { labels: DR.map(z => fRowLbl(z.x)), datasets: dsD },
+        options: { responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false },
+          plugins: { legend, tooltip: { callbacks: { label: c => c.dataset.label + ': ' + (c.raw == null ? '—' : c.dataset.yAxisID === 'y1' ? f1(c.raw) + '%' : f2(c.raw)) } } },
+          scales: { x: { grid, ticks: { maxRotation: 70, autoSkip: true } }, y: { grid, beginAtZero: true, title: { display: true, text: 'unidades por job' } }, y1: { position: 'right', grid: { drawOnChartArea: false }, ticks: { callback: v => v + '%' } } } } }));
+    }
     done();
   }
   async function exportFocusExcel(PA, PB) {
@@ -2815,6 +2938,17 @@
     [['A', PA], ['B', PB]].filter(x => x[1]).forEach(([p, P]) => P.rows.forEach(x => th.push([p, x.date, DAYN[parseISO(x.date).getDay()], x.sh === 'D' ? 'Day' : 'Night', x.qs.join(' + '), r1(x.a.v), r1(x.a.h), r1(x.a.r), r1(x.a.pct), r1(x.a.dhv), x.a.nf ? x.a.fj : null, x.a.nf ? x.a.fu : null, r1(x.val)])));
     const st = X.utils.aoa_to_sheet(th); st['!cols'] = [8, 12, 6, 7, 22, 10, 9, 9, 9, 9, 10, 12, 12].map(w => ({ wch: w })); if (th.length > 1) st['!autofilter'] = { ref: 'A1:M' + th.length };
     X.utils.book_append_sheet(wb, st, 'Turnos');
+    // v3.12: semanas (dom–sáb) y densidad por turno
+    const dRow = (x, d) => [r1(x.aD && x.aD.nf ? x.aD.fj : null), r1(d.real), r1(d.plan), r1(d.pct), r1(d.jph), r1(d.jphPct), r1(d.hDen), r1(d.hRit), d.rx ? RDX_L[rdxCls(d.rx)] : ''];
+    const dH = ['Jobs (FR)', 'Densidad real', 'Densidad plan', '% densidad', 'JPH / UPH', 'Ritmo / UPH vs meta %', 'h por densidad', 'h por ritmo', 'Lectura'];
+    const wsA = [['Periodo', 'Semana', 'Inicio (dom)', 'Parcial', 'Turnos', 'Volumen', 'Horas', 'Rate', '% plan', 'Δ horas'].concat(dH, [M.n])];
+    [['A', PA], ['B', PB]].filter(x => x[1]).forEach(([p, P]) => focusWeeks(P, p).forEach(x => wsA.push([p, pLabel('W', x.date), x.date, x.partial ? 'sí' : '', x.nT, r1(x.a.v), r1(x.a.h), r1(x.a.r), r1(x.a.pct), r1(x.a.dhv)].concat(dRow(x, denOf(x.aD, wh, k) || {}), [r1(x.val)]))));
+    X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(wsA), 'Semanas');
+    if (frOf(wh, k)) {
+      const dsA = [['Periodo', 'Fecha inicio', 'Turno', 'Cuadrante(s)', 'Volumen', 'Horas', 'Rate', '% plan'].concat(dH)];
+      [['A', PA], ['B', PB]].filter(x => x[1]).forEach(([p, P]) => P.rows.forEach(x => dsA.push([p, x.date, x.sh === 'D' ? 'Día' : 'Noche', x.qs.join(' + '), r1(x.a.v), r1(x.a.h), r1(x.a.r), r1(x.a.pct)].concat(dRow(Object.assign({ aD: x.a }, x), denOf(x.a, wh, k) || {})))));
+      X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(dsA), 'Densidad');
+    }
     xlsxDownload(X, wb, `Enfoque_${wh}_${pr.n.replace(/[^\w]+/g, '_')}_${FS.A.from}${PB ? '_vs_' + FS.B.from : ''}.xlsx`);
   }
 
